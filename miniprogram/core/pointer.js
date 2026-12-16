@@ -339,11 +339,12 @@ function computeTreePatches(oldTree, newTree, rootPrefix = 'localRenderTree', op
         patches
       );
     } else {
-      // Intercept controlled input value writes to avoid cursor jumping,
-      // while permitting programmatic resets when forceValueUpdate is enabled.
+      // Intercept controlled text input value writes to avoid cursor jumping,
+      // while allowing non-text controls (Switch, ChoicePicker, Chips, Slider, etc.) and programmatic resets.
       if (
         activeId &&
         (newTree.id === activeId || newTree.sourceId === activeId) &&
+        (newTree.component === 'TextField' || newTree.component === 'Search') &&
         key === 'value' &&
         !options.forceValueUpdate
       ) {

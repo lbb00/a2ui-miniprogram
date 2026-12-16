@@ -1,0 +1,1287 @@
+{
+  "source": "a2ui-project/a2ui conformance/core/{node_resolution,validation_result}.yaml",
+  "nodeResolutionCases": [
+    {
+      "name": "dynamic_boolean_coercion_string_true_any_case",
+      "description": "Given a CheckBox whose value is bound to /flag, when /flag is set to \"True\", the resolved value coerces to true.",
+      "action": "resolve_nodes",
+      "fixture": "test_data/node/checkbox_flag.yaml",
+      "expect": {
+        "nodes": {
+          "root": {
+            "props": {
+              "value": {
+                "value": true,
+                "writable": true
+              }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "set_data",
+          "path": "/flag",
+          "value": "True",
+          "expect": {
+            "nodes": {
+              "root": {
+                "props": {
+                  "value": {
+                    "value": true,
+                    "writable": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "dynamic_boolean_coercion_string_false",
+      "description": "Given a CheckBox whose value is bound to /flag, when /flag is set to \"FALSE\", the resolved value coerces to false.",
+      "action": "resolve_nodes",
+      "fixture": "test_data/node/checkbox_flag.yaml",
+      "expect": {
+        "nodes": {
+          "root": {
+            "props": {
+              "value": {
+                "value": true,
+                "writable": true
+              }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "set_data",
+          "path": "/flag",
+          "value": "FALSE",
+          "expect": {
+            "nodes": {
+              "root": {
+                "props": {
+                  "value": {
+                    "value": false,
+                    "writable": true
+                  }
+                }
+              }
+            },
+            "emissions": {
+              "root": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "dynamic_boolean_coercion_other_string",
+      "description": "Given a CheckBox whose value is bound to /flag, when /flag is set to a non-\"true\" string, the resolved value coerces to false.",
+      "action": "resolve_nodes",
+      "fixture": "test_data/node/checkbox_flag.yaml",
+      "expect": {
+        "nodes": {
+          "root": {
+            "props": {
+              "value": {
+                "value": true,
+                "writable": true
+              }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "set_data",
+          "path": "/flag",
+          "value": "hello",
+          "expect": {
+            "nodes": {
+              "root": {
+                "props": {
+                  "value": {
+                    "value": false,
+                    "writable": true
+                  }
+                }
+              }
+            },
+            "emissions": {
+              "root": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "dynamic_boolean_coercion_nonzero_number",
+      "description": "Given a CheckBox whose value is bound to /flag, when /flag is set to a non-zero number, the resolved value coerces to true.",
+      "action": "resolve_nodes",
+      "fixture": "test_data/node/checkbox_flag.yaml",
+      "expect": {
+        "nodes": {
+          "root": {
+            "props": {
+              "value": {
+                "value": true,
+                "writable": true
+              }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "set_data",
+          "path": "/flag",
+          "value": -3,
+          "expect": {
+            "nodes": {
+              "root": {
+                "props": {
+                  "value": {
+                    "value": true,
+                    "writable": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "dynamic_boolean_coercion_zero",
+      "description": "Given a CheckBox whose value is bound to /flag, when /flag is set to 0, the resolved value coerces to false.",
+      "action": "resolve_nodes",
+      "fixture": "test_data/node/checkbox_flag.yaml",
+      "expect": {
+        "nodes": {
+          "root": {
+            "props": {
+              "value": {
+                "value": true,
+                "writable": true
+              }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "set_data",
+          "path": "/flag",
+          "value": 0,
+          "expect": {
+            "nodes": {
+              "root": {
+                "props": {
+                  "value": {
+                    "value": false,
+                    "writable": true
+                  }
+                }
+              }
+            },
+            "emissions": {
+              "root": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "dynamic_boolean_coercion_null",
+      "description": "Given a CheckBox whose value is bound to /flag, when /flag is set to null, the resolved value coerces to false.",
+      "action": "resolve_nodes",
+      "fixture": "test_data/node/checkbox_flag.yaml",
+      "expect": {
+        "nodes": {
+          "root": {
+            "props": {
+              "value": {
+                "value": true,
+                "writable": true
+              }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "set_data",
+          "path": "/flag",
+          "value": null,
+          "expect": {
+            "nodes": {
+              "root": {
+                "props": {
+                  "value": {
+                    "value": false,
+                    "writable": true
+                  }
+                }
+              }
+            },
+            "emissions": {
+              "root": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "dynamic_boolean_coercion_validation_result",
+      "description": "Given a CheckBox whose value is bound to /flag, when /flag is set to a ValidationResult object, the resolved value coerces to its valid boolean.",
+      "action": "resolve_nodes",
+      "fixture": "test_data/node/checkbox_flag.yaml",
+      "expect": {
+        "nodes": {
+          "root": {
+            "props": {
+              "value": {
+                "value": true,
+                "writable": true
+              }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "set_data",
+          "path": "/flag",
+          "value": {
+            "valid": false,
+            "message": "Bad"
+          },
+          "expect": {
+            "nodes": {
+              "root": {
+                "props": {
+                  "value": {
+                    "value": false,
+                    "writable": true
+                  }
+                }
+              }
+            },
+            "emissions": {
+              "root": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "dynamic_boolean_coercion_other_object",
+      "description": "Given a CheckBox whose value is bound to /flag, when /flag is set to an object without a boolean valid field, the resolved value coerces to false.",
+      "action": "resolve_nodes",
+      "fixture": "test_data/node/checkbox_flag.yaml",
+      "expect": {
+        "nodes": {
+          "root": {
+            "props": {
+              "value": {
+                "value": true,
+                "writable": true
+              }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "set_data",
+          "path": "/flag",
+          "value": {
+            "other": 1
+          },
+          "expect": {
+            "nodes": {
+              "root": {
+                "props": {
+                  "value": {
+                    "value": false,
+                    "writable": true
+                  }
+                }
+              }
+            },
+            "emissions": {
+              "root": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "dynamic_string_coercion_objects_and_arrays",
+      "description": "Given plain objects and arrays bound to DynamicString properties (Text.text), all SDKs coerce them to compact JSON strings.",
+      "action": "resolve_nodes",
+      "fixture": "test_data/node/empty.yaml",
+      "expect": {
+        "nodes": {}
+      },
+      "steps": [
+        {
+          "op": "set_data",
+          "path": "/obj",
+          "value": {
+            "a": 1
+          },
+          "expect": {
+            "nodes": {}
+          }
+        },
+        {
+          "op": "set_data",
+          "path": "/arr",
+          "value": [
+            1,
+            2
+          ],
+          "expect": {
+            "nodes": {}
+          }
+        },
+        {
+          "op": "update_components",
+          "components": [
+            {
+              "id": "root",
+              "component": "Column",
+              "children": [
+                "objText",
+                "arrText"
+              ]
+            },
+            {
+              "id": "objText",
+              "component": "Text",
+              "text": {
+                "path": "/obj"
+              }
+            },
+            {
+              "id": "arrText",
+              "component": "Text",
+              "text": {
+                "path": "/arr"
+              }
+            }
+          ],
+          "expect": {
+            "nodes": {
+              "root": {
+                "component_id": "root",
+                "type": "Column",
+                "state": "resolved",
+                "props": {
+                  "children": [
+                    {
+                      "node": "root/children/0"
+                    },
+                    {
+                      "node": "root/children/1"
+                    }
+                  ]
+                }
+              },
+              "root/children/0": {
+                "component_id": "objText",
+                "type": "Text",
+                "state": "resolved",
+                "props": {
+                  "text": {
+                    "value": "{\"a\":1}",
+                    "writable": true
+                  }
+                }
+              },
+              "root/children/1": {
+                "component_id": "arrText",
+                "type": "Text",
+                "state": "resolved",
+                "props": {
+                  "text": {
+                    "value": "[1,2]",
+                    "writable": true
+                  }
+                }
+              }
+            },
+            "emissions": {}
+          }
+        }
+      ]
+    },
+    {
+      "name": "dynamic_string_coercion_numeric_edge_cases",
+      "description": "Given representative numeric edge values bound to DynamicString properties (Text.text), all SDKs format them identically to ECMAScript Number.prototype.toString.",
+      "action": "resolve_nodes",
+      "fixture": "test_data/node/empty.yaml",
+      "expect": {
+        "nodes": {}
+      },
+      "steps": [
+        {
+          "op": "set_data",
+          "path": "/nums",
+          "value": {
+            "whole": 100.0,
+            "negZero": -0.0,
+            "largeExp": 1e+21,
+            "smallExp": 0.0000001,
+            "smallDec": 0.0000025,
+            "floatImprecise": 0.30000000000000004
+          },
+          "expect": {
+            "nodes": {}
+          }
+        },
+        {
+          "op": "update_components",
+          "components": [
+            {
+              "id": "root",
+              "component": "Column",
+              "children": [
+                "t0",
+                "t1",
+                "t2",
+                "t3",
+                "t4",
+                "t5"
+              ]
+            },
+            {
+              "id": "t0",
+              "component": "Text",
+              "text": {
+                "path": "/nums/whole"
+              }
+            },
+            {
+              "id": "t1",
+              "component": "Text",
+              "text": {
+                "path": "/nums/negZero"
+              }
+            },
+            {
+              "id": "t2",
+              "component": "Text",
+              "text": {
+                "path": "/nums/largeExp"
+              }
+            },
+            {
+              "id": "t3",
+              "component": "Text",
+              "text": {
+                "path": "/nums/smallExp"
+              }
+            },
+            {
+              "id": "t4",
+              "component": "Text",
+              "text": {
+                "path": "/nums/smallDec"
+              }
+            },
+            {
+              "id": "t5",
+              "component": "Text",
+              "text": {
+                "path": "/nums/floatImprecise"
+              }
+            }
+          ],
+          "expect": {
+            "nodes": {
+              "root": {
+                "component_id": "root",
+                "type": "Column",
+                "state": "resolved",
+                "props": {
+                  "children": [
+                    {
+                      "node": "root/children/0"
+                    },
+                    {
+                      "node": "root/children/1"
+                    },
+                    {
+                      "node": "root/children/2"
+                    },
+                    {
+                      "node": "root/children/3"
+                    },
+                    {
+                      "node": "root/children/4"
+                    },
+                    {
+                      "node": "root/children/5"
+                    }
+                  ]
+                }
+              },
+              "root/children/0": {
+                "component_id": "t0",
+                "type": "Text",
+                "state": "resolved",
+                "props": {
+                  "text": {
+                    "value": "100",
+                    "writable": true
+                  }
+                }
+              },
+              "root/children/1": {
+                "component_id": "t1",
+                "type": "Text",
+                "state": "resolved",
+                "props": {
+                  "text": {
+                    "value": "0",
+                    "writable": true
+                  }
+                }
+              },
+              "root/children/2": {
+                "component_id": "t2",
+                "type": "Text",
+                "state": "resolved",
+                "props": {
+                  "text": {
+                    "value": "1e+21",
+                    "writable": true
+                  }
+                }
+              },
+              "root/children/3": {
+                "component_id": "t3",
+                "type": "Text",
+                "state": "resolved",
+                "props": {
+                  "text": {
+                    "value": "1e-7",
+                    "writable": true
+                  }
+                }
+              },
+              "root/children/4": {
+                "component_id": "t4",
+                "type": "Text",
+                "state": "resolved",
+                "props": {
+                  "text": {
+                    "value": "0.0000025",
+                    "writable": true
+                  }
+                }
+              },
+              "root/children/5": {
+                "component_id": "t5",
+                "type": "Text",
+                "state": "resolved",
+                "props": {
+                  "text": {
+                    "value": "0.30000000000000004",
+                    "writable": true
+                  }
+                }
+              }
+            },
+            "emissions": {}
+          }
+        }
+      ]
+    }
+  ],
+  "validationResultCases": [
+    {
+      "name": "test_validation_result_dynamic_object_return",
+      "features": [
+        "F-CORE-27"
+      ],
+      "description": "Verifies CheckRule evaluation capturing dynamic ValidationResult object returned from custom validation function.",
+      "catalog": {
+        "protocolVersion": "1.0"
+      },
+      "action": "validate",
+      "steps": [
+        {
+          "payload": [
+            {
+              "version": "1.0",
+              "createSurface": {
+                "surfaceId": "form_surface",
+                "catalogId": "basic",
+                "dataModel": {
+                  "email": "invalid-email-address"
+                },
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "TextField",
+                    "label": "Email",
+                    "value": {
+                      "@path": "/email"
+                    },
+                    "@checks": [
+                      {
+                        "condition": {
+                          "@call": "email",
+                          "args": {
+                            "value": {
+                              "@path": "/email"
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "surfaces": {
+          "form_surface": {
+            "isValid": {
+              "root": false
+            },
+            "validationErrors": {
+              "root": [
+                "Please enter a valid email address (e.g. user@example.com)."
+              ]
+            },
+            "validationResults": {
+              "root": [
+                {
+                  "valid": false,
+                  "code": "INVALID_EMAIL",
+                  "message": "Please enter a valid email address (e.g. user@example.com).",
+                  "severity": "error"
+                }
+              ]
+            },
+            "validationResult": {
+              "root": {
+                "valid": false,
+                "code": "INVALID_EMAIL",
+                "message": "Please enter a valid email address (e.g. user@example.com).",
+                "severity": "error"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "test_validation_result_boolean_fallback",
+      "features": [
+        "F-CORE-27"
+      ],
+      "description": "Verifies CheckRule evaluation when validation function returns primitive boolean, falling back to CheckRule message.",
+      "catalog": {
+        "protocolVersion": "1.0"
+      },
+      "action": "validate",
+      "steps": [
+        {
+          "payload": [
+            {
+              "version": "1.0",
+              "createSurface": {
+                "surfaceId": "form_surface",
+                "catalogId": "basic",
+                "dataModel": {
+                  "age": 15
+                },
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "TextField",
+                    "label": "Age",
+                    "value": {
+                      "@path": "/age"
+                    },
+                    "@checks": [
+                      {
+                        "condition": {
+                          "@call": "numeric",
+                          "args": {
+                            "value": {
+                              "@path": "/age"
+                            },
+                            "min": 18
+                          }
+                        },
+                        "message": "Must be 18 or older."
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "surfaces": {
+          "form_surface": {
+            "isValid": {
+              "root": false
+            },
+            "validationErrors": {
+              "root": [
+                "Must be 18 or older."
+              ]
+            },
+            "validationResults": {
+              "root": [
+                {
+                  "valid": false,
+                  "message": "Must be 18 or older.",
+                  "severity": "error"
+                }
+              ]
+            },
+            "validationResult": {
+              "root": {
+                "valid": false,
+                "message": "Must be 18 or older."
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "test_validation_result_non_boolean_valid_fails",
+      "features": [
+        "F-CORE-27"
+      ],
+      "description": "Verifies that a CheckRule fails when its condition resolves to an object whose valid member is not a boolean, falling back to the CheckRule message.",
+      "catalog": {
+        "protocolVersion": "1.0"
+      },
+      "action": "validate",
+      "steps": [
+        {
+          "payload": [
+            {
+              "version": "1.0",
+              "createSurface": {
+                "surfaceId": "form_surface",
+                "catalogId": "basic",
+                "dataModel": {
+                  "name": "Ada",
+                  "check": {
+                    "valid": "true"
+                  }
+                },
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "TextField",
+                    "label": "Name",
+                    "value": {
+                      "@path": "/name"
+                    },
+                    "@checks": [
+                      {
+                        "condition": {
+                          "@path": "/check"
+                        },
+                        "message": "Check failed."
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "surfaces": {
+          "form_surface": {
+            "isValid": {
+              "root": false
+            },
+            "validationErrors": {
+              "root": [
+                "Check failed."
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "test_validation_result_warning_and_info_non_blocking",
+      "features": [
+        "F-CORE-27"
+      ],
+      "description": "Verifies that CheckRules returning severity warning or info populate validationResults while keeping isValid true and validationErrors empty.",
+      "catalog": {
+        "protocolVersion": "1.0"
+      },
+      "action": "validate",
+      "steps": [
+        {
+          "payload": [
+            {
+              "version": "1.0",
+              "createSurface": {
+                "surfaceId": "form_surface",
+                "catalogId": "basic",
+                "dataModel": {
+                  "password": "secret",
+                  "warningCheck": {
+                    "valid": false,
+                    "code": "WEAK_PASSWORD",
+                    "message": "Password could be stronger.",
+                    "severity": "warning"
+                  },
+                  "infoCheck": {
+                    "valid": false,
+                    "code": "PASSWORD_HINT",
+                    "message": "Consider adding symbols.",
+                    "severity": "info"
+                  }
+                },
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "TextField",
+                    "label": "Password",
+                    "value": {
+                      "@path": "/password"
+                    },
+                    "@checks": [
+                      {
+                        "condition": {
+                          "@path": "/warningCheck"
+                        }
+                      },
+                      {
+                        "condition": {
+                          "@path": "/infoCheck"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "surfaces": {
+          "form_surface": {
+            "isValid": {
+              "root": true
+            },
+            "validationErrors": {
+              "root": []
+            },
+            "validationResults": {
+              "root": [
+                {
+                  "valid": false,
+                  "code": "WEAK_PASSWORD",
+                  "message": "Password could be stronger.",
+                  "severity": "warning"
+                },
+                {
+                  "valid": false,
+                  "code": "PASSWORD_HINT",
+                  "message": "Consider adding symbols.",
+                  "severity": "info"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "test_validation_result_multiple_rules_preserve_order",
+      "features": [
+        "F-CORE-27"
+      ],
+      "description": "Verifies that a component with two failing error rules and one failing warning rule preserves declaration order in validationErrors and validationResults.",
+      "catalog": {
+        "protocolVersion": "1.0"
+      },
+      "action": "validate",
+      "steps": [
+        {
+          "payload": [
+            {
+              "version": "1.0",
+              "createSurface": {
+                "surfaceId": "form_surface",
+                "catalogId": "basic",
+                "dataModel": {
+                  "email": "bad",
+                  "warningCheck": {
+                    "valid": false,
+                    "code": "DOMAIN_WARNING",
+                    "message": "External domain requires approval.",
+                    "severity": "warning"
+                  }
+                },
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "TextField",
+                    "label": "Corporate Email",
+                    "value": {
+                      "@path": "/email"
+                    },
+                    "@checks": [
+                      {
+                        "condition": {
+                          "@call": "email",
+                          "args": {
+                            "value": {
+                              "@path": "/email"
+                            }
+                          }
+                        },
+                        "message": "Must be a valid email address."
+                      },
+                      {
+                        "condition": {
+                          "@path": "/warningCheck"
+                        }
+                      },
+                      {
+                        "condition": {
+                          "@call": "length",
+                          "args": {
+                            "value": {
+                              "@path": "/email"
+                            },
+                            "min": 10
+                          }
+                        },
+                        "message": "Email must be at least 10 characters."
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "surfaces": {
+          "form_surface": {
+            "isValid": {
+              "root": false
+            },
+            "validationErrors": {
+              "root": [
+                "Must be a valid email address.",
+                "Email must be at least 10 characters."
+              ]
+            },
+            "validationResults": {
+              "root": [
+                {
+                  "valid": false,
+                  "code": "INVALID_EMAIL",
+                  "message": "Must be a valid email address.",
+                  "severity": "error"
+                },
+                {
+                  "valid": false,
+                  "code": "DOMAIN_WARNING",
+                  "message": "External domain requires approval.",
+                  "severity": "warning"
+                },
+                {
+                  "valid": false,
+                  "message": "Email must be at least 10 characters.",
+                  "severity": "error"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "test_validation_result_reactive_recovery_on_data_update",
+      "features": [
+        "F-CORE-27"
+      ],
+      "description": "Verifies that failing validation recovers reactively when updateDataModel provides a valid value in a subsequent step.",
+      "catalog": {
+        "protocolVersion": "1.0"
+      },
+      "action": "validate",
+      "steps": [
+        {
+          "payload": [
+            {
+              "version": "1.0",
+              "createSurface": {
+                "surfaceId": "form_surface",
+                "catalogId": "basic",
+                "dataModel": {
+                  "email": "not-an-email"
+                },
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "TextField",
+                    "label": "Email",
+                    "value": {
+                      "@path": "/email"
+                    },
+                    "@checks": [
+                      {
+                        "condition": {
+                          "@call": "email",
+                          "args": {
+                            "value": {
+                              "@path": "/email"
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ],
+          "expect": {
+            "surfaces": {
+              "form_surface": {
+                "isValid": {
+                  "root": false
+                },
+                "validationErrors": {
+                  "root": [
+                    "Please enter a valid email address (e.g. user@example.com)."
+                  ]
+                },
+                "validationResults": {
+                  "root": [
+                    {
+                      "valid": false,
+                      "code": "INVALID_EMAIL",
+                      "message": "Please enter a valid email address (e.g. user@example.com).",
+                      "severity": "error"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "payload": [
+            {
+              "version": "1.0",
+              "updateDataModel": {
+                "surfaceId": "form_surface",
+                "path": "/email",
+                "value": "user@example.com"
+              }
+            }
+          ],
+          "expect": {
+            "surfaces": {
+              "form_surface": {
+                "isValid": {
+                  "root": true
+                },
+                "validationErrors": {
+                  "root": []
+                },
+                "validationResults": {
+                  "root": []
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "test_validation_result_coercion_in_logical_and_or_not",
+      "features": [
+        "F-CORE-27"
+      ],
+      "description": "Verifies that ValidationResult objects returned by functions inside logical and, or, and not expressions are coerced via their .valid boolean property.",
+      "catalog": {
+        "protocolVersion": "1.0"
+      },
+      "action": "validate",
+      "steps": [
+        {
+          "payload": [
+            {
+              "version": "1.0",
+              "createSurface": {
+                "surfaceId": "form_surface",
+                "catalogId": "basic",
+                "dataModel": {
+                  "email": "invalid-email",
+                  "allowOverride": true
+                },
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "Column",
+                    "children": [
+                      "and_field",
+                      "or_field",
+                      "not_field"
+                    ]
+                  },
+                  {
+                    "id": "and_field",
+                    "component": "TextField",
+                    "label": "And Field",
+                    "value": {
+                      "@path": "/email"
+                    },
+                    "@checks": [
+                      {
+                        "condition": {
+                          "@call": "and",
+                          "args": {
+                            "values": [
+                              {
+                                "@call": "email",
+                                "args": {
+                                  "value": {
+                                    "@path": "/email"
+                                  }
+                                }
+                              },
+                              {
+                                "@path": "/allowOverride"
+                              }
+                            ]
+                          }
+                        },
+                        "message": "And check failed."
+                      }
+                    ]
+                  },
+                  {
+                    "id": "or_field",
+                    "component": "TextField",
+                    "label": "Or Field",
+                    "value": {
+                      "@path": "/email"
+                    },
+                    "@checks": [
+                      {
+                        "condition": {
+                          "@call": "or",
+                          "args": {
+                            "values": [
+                              {
+                                "@call": "email",
+                                "args": {
+                                  "value": {
+                                    "@path": "/email"
+                                  }
+                                }
+                              },
+                              {
+                                "@path": "/allowOverride"
+                              }
+                            ]
+                          }
+                        },
+                        "message": "Or check failed."
+                      }
+                    ]
+                  },
+                  {
+                    "id": "not_field",
+                    "component": "TextField",
+                    "label": "Not Field",
+                    "value": {
+                      "@path": "/email"
+                    },
+                    "@checks": [
+                      {
+                        "condition": {
+                          "@call": "not",
+                          "args": {
+                            "value": {
+                              "@call": "email",
+                              "args": {
+                                "value": {
+                                  "@path": "/email"
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "message": "Not check failed."
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "surfaces": {
+          "form_surface": {
+            "isValid": {
+              "and_field": false,
+              "or_field": true,
+              "not_field": true
+            },
+            "validationErrors": {
+              "and_field": [
+                "And check failed."
+              ],
+              "or_field": [],
+              "not_field": []
+            },
+            "validationResults": {
+              "and_field": [
+                {
+                  "valid": false,
+                  "message": "And check failed.",
+                  "severity": "error"
+                }
+              ],
+              "or_field": [],
+              "not_field": []
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -128,10 +128,10 @@ console.log('\n👉 [2/6] Verify P0.2: virtualHost option, WXSS @import removal 
   delete require.cache[require.resolve('../miniprogram/components/a2ui-surface-layer/a2ui-surface-layer.js')];
   require('../miniprogram/components/a2ui-surface-layer/a2ui-surface-layer.js');
 
-  // 1. Check virtualHost & styleIsolation
+  // 1. Check virtualHost & styleIsolation (shared so deep layers inherit a2ui-surface.wxss without @import)
   assert.ok(layerDef.options, 'a2ui-surface-layer must configure options');
   assert.strictEqual(layerDef.options.virtualHost, true, 'virtualHost: true must be enabled');
-  assert.strictEqual(layerDef.options.styleIsolation, 'apply-shared', 'styleIsolation: apply-shared must be enabled');
+  assert.strictEqual(layerDef.options.styleIsolation, 'shared', 'styleIsolation: shared must be enabled so depth>=5 layers receive .a2ui-* styles without @import');
 
   // 2. Check a2ui-surface-layer.wxss
   const layerWxssPath = path.resolve(__dirname, '../miniprogram/components/a2ui-surface-layer/a2ui-surface-layer.wxss');

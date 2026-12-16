@@ -1,11 +1,16 @@
+<import src="../a2ui-surface/templates.wxml" />
+
 <view class="a2ui-node-slot-wrap">
-  <a2ui-custom-node 
-    node="{{node}}" 
-    surfaceId="{{surfaceId}}" 
-    uiState="{{uiState}}" 
+  <a2ui-custom-node
+    wx:if="{{node && node.isCustom}}"
+    node="{{node}}"
+    surfaceId="{{surfaceId}}"
+    uiState="{{uiState}}"
     scope="{{scope}}"
-    bind:action="onRelayAction"
-    bind:inputChange="onRelayInput"
-    bind:uiStateChange="onRelayUIState"
+    generic:a2ui-custom-node="a2ui-custom-node"
+    catch:action="onRelayAction"
+    catch:inputChange="onRelayInput"
+    catch:uiStateChange="onRelayUIState"
   />
+  <template wx:elif="{{node}}" is="tmpl_0_node" data="{{ i: node, surfaceId, uiState }}" />
 </view>

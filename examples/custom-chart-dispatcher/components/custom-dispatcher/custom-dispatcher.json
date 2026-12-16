@@ -1,0 +1,8 @@
+{
+  "component": true,
+  "usingComponents": {
+    "custom-dispatcher": "./custom-dispatcher",
+    "a2ui-foundation-node": "../../../../miniprogram/components/a2ui-foundation-node/a2ui-foundation-node",
+    "a2ui-node-slot": "../../../../miniprogram/components/a2ui-node-slot/a2ui-node-slot"
+  }
+}

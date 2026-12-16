@@ -7,8 +7,13 @@
 const {
   A2UI_VERSION,
   A2UI_MIME_TYPE,
+  isPathBinding,
   resolveValue,
   resolveDeep,
+  coerceDynamicString,
+  evaluateFunction,
+  resolveAndAuthorizeFunction,
+  lookupCatalogHandler,
   toBool,
   openUrl,
   createRendererCapabilities
@@ -18,6 +23,262 @@ const { hasMarkdown, parseMarkdown } = require('./markdown');
 
 const MAX_DEPTH = 32;
 const MAX_TOTAL_NODES = 5000;
+
+/**
+ * Injective, collision-free uiKey encoder safe for WeChat setData property paths.
+ */
+function encodeUiKey(id) {
+  return String(id == null ? 'def' : id)
+    .replace(/_(u|filter$|playing$|open$)/g, (_, s) => `_u${s}`)
+    .replace(/[^a-zA-Z0-9_]/g, (ch) => `_u${ch.charCodeAt(0).toString(16)}_`);
+}
+
+/**
+ * Standard Basic Catalog Icon glyph map (59 standard icons + legacy aliases)
+ */
+const ICON_MAP = {
+  accountCircle: '👤',
+  add: '➕',
+  arrowBack: '←',
+  arrowForward: '→',
+  attachFile: '📎',
+  calendarToday: '📅',
+  call: '📞',
+  camera: '📷',
+  check: '✅',
+  close: '✕',
+  delete: '🗑',
+  download: '⬇',
+  edit: '✏️',
+  event: '🗓',
+  error: '❌',
+  fastForward: '⏩',
+  favorite: '❤️',
+  favoriteOff: '🤍',
+  folder: '📁',
+  help: '❓',
+  home: '🏠',
+  info: 'ℹ️',
+  locationOn: '📍',
+  lock: '🔒',
+  lockOpen: '🔓',
+  mail: '✉️',
+  menu: '☰',
+  moreVert: '⋮',
+  moreHoriz: '⋯',
+  notificationsOff: '🔕',
+  notifications: '🔔',
+  pause: '⏸',
+  payment: '💳',
+  person: '👤',
+  phone: '📞',
+  photo: '🖼',
+  play: '▶',
+  print: '🖨',
+  refresh: '🔄',
+  rewind: '⏪',
+  search: '🔍',
+  send: '✈️',
+  settings: '⚙️',
+  share: '↗️',
+  shoppingCart: '🛒',
+  skipNext: '⏭',
+  skipPrevious: '⏮',
+  star: '⭐',
+  starHalf: '✨',
+  starOff: '☆',
+  stop: '⏹',
+  upload: '⬆',
+  visibility: '👁',
+  visibilityOff: '🙈',
+  volumeDown: '🔉',
+  volumeMute: '🔈',
+  volumeOff: '🔇',
+  volumeUp: '🔊',
+  warning: '⚠️',
+  // Legacy aliases preserved for backward compatibility
+  flight: '✈️',
+  calendar: '📅',
+  time: '🕒',
+  location: '📍',
+  email: '✉️',
+  music: '🎵',
+  heart: '❤️',
+};
+
+const ICON_MAP_LOWER = Object.create(null);
+for (const [k, v] of Object.entries(ICON_MAP)) {
+  ICON_MAP_LOWER[k.toLowerCase()] = v;
+}
+
+const DYNAMIC_STRING_PROPS = new Set([
+  'text',
+  'url',
+  'label',
+  'title',
+  'subtitle',
+  'artist',
+  'poster',
+  'posterUrl',
+  'address',
+  'description',
+  'placeholder',
+  'header',
+]);
+
+/**
+ * Parses date/time string (ISO, space-separated datetime, HH:mm, or YYYY-MM-DD) into local picker parts
+ */
+function parseDateTimeParts(rawStr) {
+  if (!rawStr) {
+    return { date: '', time: '', timeSec: '00', isIso: false };
+  }
+  const str = String(rawStr);
+  const parsedDate = new Date(str);
+  const isIsoFormat = !isNaN(parsedDate.getTime()) && (str.includes('T') || str.includes('Z'));
+  if (isIsoFormat) {
+    const Y = parsedDate.getFullYear();
+    const M = String(parsedDate.getMonth() + 1).padStart(2, '0');
+    const D = String(parsedDate.getDate()).padStart(2, '0');
+    const hh = String(parsedDate.getHours()).padStart(2, '0');
+    const mm = String(parsedDate.getMinutes()).padStart(2, '0');
+    const ss = String(parsedDate.getSeconds()).padStart(2, '0');
+    return {
+      date: `${Y}-${M}-${D}`,
+      time: `${hh}:${mm}`,
+      timeSec: ss,
+      isIso: true,
+    };
+  }
+  const spaceDtMatch = str.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::(\d{2}))?/);
+  if (spaceDtMatch) {
+    return {
+      date: spaceDtMatch[1],
+      time: spaceDtMatch[2],
+      timeSec: spaceDtMatch[3] || '00',
+      isIso: false,
+    };
+  }
+  if (str.includes(':') && !str.includes('T')) {
+    return {
+      date: '',
+      time: str.slice(0, 5),
+      timeSec: '00',
+      isIso: false,
+    };
+  }
+  return {
+    date: str,
+    time: '',
+    timeSec: '00',
+    isIso: false,
+  };
+}
+
+/**
+ * Extracts function names referenced inside template interpolation strings (${...} and fn(...))
+ */
+function extractExprFunctions(str, out) {
+  const fnCallRe = /([@a-zA-Z0-9_]+)\s*\(/g;
+  let match;
+  while ((match = fnCallRe.exec(str)) !== null) {
+    const rawName = match[1];
+    out.add(rawName.startsWith('@') ? rawName.slice(1) : rawName);
+  }
+}
+
+/**
+ * Recursively collects function names referenced via @call, call, or ${...} in arguments
+ */
+function collectCalledFunctions(val, out = new Set(), seen = new WeakSet()) {
+  if (val == null) return out;
+  if (typeof val === 'string') {
+    if (val.includes('${')) {
+      let idx = 0;
+      while ((idx = val.indexOf('${', idx)) !== -1) {
+        const innerStart = idx + 2;
+        let depth = 1;
+        let inQuote = null;
+        let i = innerStart;
+        for (; i < val.length; i++) {
+          const ch = val[i];
+          if (inQuote) {
+            if (ch === inQuote && val[i - 1] !== '\\') inQuote = null;
+          } else if (ch === '"' || ch === "'") {
+            inQuote = ch;
+          } else if (ch === '{') {
+            depth++;
+          } else if (ch === '}') {
+            depth--;
+            if (depth === 0) break;
+          }
+        }
+        const expr = depth === 0 ? val.slice(innerStart, i) : val.slice(innerStart);
+        extractExprFunctions(expr, out);
+        idx = (depth === 0 ? i + 1 : val.length);
+      }
+    }
+    return out;
+  }
+  if (typeof val !== 'object') return out;
+  if (seen.has(val)) return out;
+  seen.add(val);
+
+  if (typeof val['@call'] === 'string') {
+    const name = val['@call'];
+    out.add(name.startsWith('@') ? name.slice(1) : name);
+  } else if (typeof val.call === 'string') {
+    const name = val.call;
+    out.add(name.startsWith('@') ? name.slice(1) : name);
+  }
+
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      collectCalledFunctions(item, out, seen);
+    }
+  } else {
+    for (const k of Object.keys(val)) {
+      collectCalledFunctions(val[k], out, seen);
+    }
+  }
+  return out;
+}
+
+function collectCalledFunctionSpecs(val, inheritedCatalogId = undefined, out = [], seen = new WeakSet()) {
+  if (val == null) return out;
+  if (typeof val === 'string') {
+    const strFns = collectCalledFunctions(val, new Set(), seen);
+    for (const fn of strFns) {
+      out.push({ fnName: fn, catalogId: inheritedCatalogId, isExplicitCatalog: false });
+    }
+    return out;
+  }
+  if (typeof val !== 'object') return out;
+  if (seen.has(val)) return out;
+  seen.add(val);
+
+  let nextInherited = inheritedCatalogId;
+  if (typeof val['@call'] === 'string' || typeof val.call === 'string') {
+    const rawName = typeof val['@call'] === 'string' ? val['@call'] : val.call;
+    const fnName = rawName.startsWith('@') ? rawName.slice(1) : rawName;
+    const hasOwnCat = val['@catalogId'] !== undefined || val.catalogId !== undefined;
+    const catId = val['@catalogId'] !== undefined ? val['@catalogId'] : val.catalogId;
+    const effectiveCat = hasOwnCat ? catId : inheritedCatalogId;
+    out.push({ fnName, catalogId: effectiveCat, isExplicitCatalog: hasOwnCat });
+    nextInherited = effectiveCat;
+  }
+
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      collectCalledFunctionSpecs(item, nextInherited, out, seen);
+    }
+  } else {
+    for (const k of Object.keys(val)) {
+      collectCalledFunctionSpecs(val[k], nextInherited, out, seen);
+    }
+  }
+  return out;
+}
 
 /**
  * Standard structured A2UI Error class with error code
@@ -155,18 +416,185 @@ class A2UIEngine {
     this.outboundListeners = new Set();
     this.errorListeners = new Set();
     this.rendererFunctions = new Map();
+    this.customFunctions = new Map();
     this.customComponents = new Set();
     this.catalogs = new Map();
     this._storage = new Map();
     this._clipboard = '';
     this._lastVibrate = null;
     this.pendingAgentCalls = new Map();
+    this.inFlightFunctionCalls = new Set();
     this.executedFunctionCalls = new Set();
     this._callSeq = 0;
     this._isDestroyed = false;
     this._rendererCallEpoch = 0;
     this.legacyOutbound = options.legacyOutbound !== undefined ? Boolean(options.legacyOutbound) : true;
+    this.strictCatalog = Boolean(options.strictCatalog);
+    this.warnDeprecatedTheme = Boolean(options.warnDeprecatedTheme);
     this.registerBuiltinRendererFunctions();
+    this.registerBuiltinFunctions();
+  }
+
+  /**
+   * Register built-in local state action functions (executed only under user activation)
+   */
+  registerBuiltinFunctions() {
+    const resolveTargetSegs = (args, ctx) => {
+      const rawPath = args.path !== undefined ? args.path : args.target;
+      if (typeof rawPath !== 'string' || rawPath === '') return null;
+      return resolveSegs(rawPath, ctx && ctx.scope ? ctx.scope : null);
+    };
+
+    this.registerFunction('setValue', (args = {}, ctx = {}) => {
+      if (!ctx || !ctx.allowUserActivation || !ctx.engine || !ctx.surfaceId) return undefined;
+      const segs = resolveTargetSegs(args, ctx);
+      if (!segs || segs.length === 0) return undefined;
+      const absPath = toPointer(segs);
+      const nextVal = args.value !== undefined ? args.value : null;
+      ctx.engine.updateLocalValue(ctx.surfaceId, absPath, nextVal);
+      ctx.engine.notify(ctx.surfaceId);
+      return nextVal;
+    });
+
+    this.registerFunction('toggleValue', (args = {}, ctx = {}) => {
+      if (!ctx || !ctx.allowUserActivation || !ctx.engine || !ctx.surfaceId) return undefined;
+      const surface = ctx.engine.surfaces.get(ctx.surfaceId);
+      if (!surface) return undefined;
+      const segs = resolveTargetSegs(args, ctx);
+      if (!segs || segs.length === 0) return undefined;
+      const current = getIn(surface.dataModel, segs);
+      const nextVal = !toBool(current);
+      ctx.engine.updateLocalValue(ctx.surfaceId, toPointer(segs), nextVal);
+      ctx.engine.notify(ctx.surfaceId);
+      return nextVal;
+    });
+
+    this.registerFunction('adjustValue', (args = {}, ctx = {}) => {
+      if (!ctx || !ctx.allowUserActivation || !ctx.engine || !ctx.surfaceId) return undefined;
+      const surface = ctx.engine.surfaces.get(ctx.surfaceId);
+      if (!surface) return undefined;
+      const segs = resolveTargetSegs(args, ctx);
+      if (!segs || segs.length === 0) return undefined;
+      const current = Number(getIn(surface.dataModel, segs)) || 0;
+      const rawDelta = args.delta !== undefined
+        ? args.delta
+        : (args.step !== undefined ? args.step : (args.amount !== undefined ? args.amount : (args.value !== undefined ? args.value : 1)));
+      const delta = Number(rawDelta);
+      let nextVal = current + (Number.isFinite(delta) ? delta : 0);
+      if (args.min !== undefined && Number.isFinite(Number(args.min))) {
+        nextVal = Math.max(Number(args.min), nextVal);
+      }
+      if (args.max !== undefined && Number.isFinite(Number(args.max))) {
+        nextVal = Math.min(Number(args.max), nextVal);
+      }
+      ctx.engine.updateLocalValue(ctx.surfaceId, toPointer(segs), nextVal);
+      ctx.engine.notify(ctx.surfaceId);
+      return nextVal;
+    });
+  }
+
+  /**
+   * Register extension expression/action function (e.g. Foundation Catalog functions)
+   */
+  registerFunction(name, handler) {
+    if (typeof name === 'string' && name && typeof handler === 'function') {
+      this.customFunctions.set(name, handler);
+    }
+  }
+
+  /**
+   * Add or register catalog metadata and optional function handlers.
+   * By default (when strictCatalog is false), registration stores metadata only and does not enforce authorization.
+   * components, functions and allowedCallers are descriptive, not access-control lists.
+   * Callers must authorize untrusted requests before dispatching them to the engine.
+   */
+  addCatalog(catalogId, def = {}) {
+    if (!catalogId || typeof catalogId !== 'string') return null;
+    if (this.strictCatalog && this.catalogs.has(catalogId)) {
+      throw new A2UIError(ErrorCodes.VALIDATION_FAILED, `CatalogError: Catalog already registered: ${catalogId}`);
+    }
+    const normalizedDef = def && typeof def === 'object' ? def : {};
+
+    const functionNames = [];
+    const functionMeta = new Map();
+    const functionHandlers = new Map();
+    if (Array.isArray(normalizedDef.functions) || normalizedDef.functions instanceof Set) {
+      for (const fn of normalizedDef.functions) {
+        if (typeof fn === 'string') {
+          functionNames.push(fn);
+        } else if (fn && typeof fn === 'object' && typeof fn.name === 'string') {
+          functionNames.push(fn.name);
+          functionMeta.set(fn.name, {
+            allowedCallers: Array.isArray(fn.allowedCallers) ? fn.allowedCallers.slice() : undefined,
+            requiresUserActivation: Boolean(fn.requiresUserActivation),
+          });
+        }
+      }
+    } else if (normalizedDef.functions && typeof normalizedDef.functions === 'object') {
+      for (const [fnName, fnSpec] of Object.entries(normalizedDef.functions)) {
+        functionNames.push(fnName);
+        if (fnSpec && typeof fnSpec === 'object') {
+          functionMeta.set(fnName, {
+            allowedCallers: Array.isArray(fnSpec.allowedCallers) ? fnSpec.allowedCallers.slice() : undefined,
+            requiresUserActivation: Boolean(fnSpec.requiresUserActivation),
+          });
+        }
+      }
+    }
+
+    if (normalizedDef.functionHandlers && typeof normalizedDef.functionHandlers === 'object') {
+      const entries = normalizedDef.functionHandlers instanceof Map
+        ? normalizedDef.functionHandlers.entries()
+        : Object.entries(normalizedDef.functionHandlers);
+      for (const [fnName, handler] of entries) {
+        if (typeof handler === 'function') {
+          functionHandlers.set(fnName, handler);
+          if (!functionNames.includes(fnName)) {
+            functionNames.push(fnName);
+          }
+        }
+      }
+    }
+
+    const catalogRecord = {
+      catalogId,
+      components: new Set(normalizedDef.components || []),
+      functions: new Set(functionNames),
+      functionMeta,
+      functionHandlers,
+      allowedCallers: normalizedDef.allowedCallers || ['agent', 'renderer'],
+      compatibleCatalogIds: Array.isArray(normalizedDef.compatibleCatalogIds)
+        ? normalizedDef.compatibleCatalogIds.slice()
+        : [],
+      ...(normalizedDef.protocolVersion !== undefined ? { protocolVersion: normalizedDef.protocolVersion } : {}),
+      ...(normalizedDef.requiresUserActivation !== undefined ? { requiresUserActivation: Boolean(normalizedDef.requiresUserActivation) } : {}),
+      propagateToAllSurfaces: Boolean(normalizedDef.propagateToAllSurfaces),
+      strict: Boolean(normalizedDef.strict),
+    };
+
+    this.catalogs.set(catalogId, catalogRecord);
+
+    // Propagate newly added catalog to compatible active surfaces
+    for (const surface of this.surfaces.values()) {
+      if (!surface.catalogIds) {
+        surface.catalogIds = new Set();
+        if (surface.catalogId) surface.catalogIds.add(surface.catalogId);
+      }
+      const isCompatible =
+        surface.catalogId === catalogId ||
+        surface.catalogIds.has(catalogId) ||
+        (normalizedDef.protocolVersion !== undefined &&
+          surface.protocolVersion !== undefined &&
+          surface.protocolVersion === normalizedDef.protocolVersion) ||
+        (Array.isArray(normalizedDef.compatibleCatalogIds) &&
+          normalizedDef.compatibleCatalogIds.some((id) => surface.catalogId === id || surface.catalogIds.has(id))) ||
+        normalizedDef.propagateToAllSurfaces === true;
+      if (isCompatible) {
+        surface.catalogIds.add(catalogId);
+      }
+    }
+
+    return catalogRecord;
   }
 
   /**
@@ -175,12 +603,257 @@ class A2UIEngine {
    * Callers must authorize untrusted requests before dispatching them to the engine.
    */
   registerCatalog(catalogId, def = {}) {
-    this.catalogs.set(catalogId, {
+    return this.addCatalog(catalogId, def);
+  }
+
+  /**
+   * Builds a unified evaluation context for expression/function evaluation on a surface
+   */
+  _buildEvalCtx(surface, overrides = {}) {
+    const surfaceId = overrides.surfaceId !== undefined
+      ? overrides.surfaceId
+      : (surface ? surface.surfaceId : null);
+    const catalogId = overrides.catalogId !== undefined
+      ? overrides.catalogId
+      : (surface ? surface.catalogId : null);
+    return {
+      customFunctions: this.customFunctions,
+      catalogs: this.catalogs,
+      surfaceCatalogIds: surface && surface.catalogIds ? surface.catalogIds : null,
+      explicitSurfaceCatalogIds: surface && surface.explicitCatalogIds ? surface.explicitCatalogIds : null,
       catalogId,
-      components: new Set(def.components || []),
-      functions: new Set(def.functions || []),
-      allowedCallers: def.allowedCallers || ['agent', 'renderer'],
+      surfaceProtocolVersion: surface ? surface.protocolVersion : undefined,
+      strictCatalog: Boolean(this.strictCatalog),
+      rendererFunctions: this.rendererFunctions,
+      engine: this,
+      surfaceId,
+      scope: overrides.scope || null,
+      caller: overrides.caller || 'renderer',
+      allowUserActivation: Boolean(overrides.allowUserActivation),
+      ...(overrides.explicitCallCatalogId !== undefined ? { explicitCallCatalogId: Boolean(overrides.explicitCallCatalogId) } : {}),
+      ...(overrides.onBoundaryError ? { onBoundaryError: overrides.onBoundaryError } : {}),
+      ...(overrides.visitingChecks ? { visitingChecks: overrides.visitingChecks } : {}),
+      ...(overrides.checkState ? { checkState: overrides.checkState } : {}),
+    };
+  }
+
+  /**
+   * Evaluates @checks on a component using the engine's full evaluation context
+   */
+  _evaluateComponentChecks(surface, comp, scope = null, evalCtx = null) {
+    if (!surface || !comp) {
+      return { valid: true, failedCheck: null, validationError: undefined, resolvedChecks: [] };
+    }
+    const rawChecks = comp['@checks'] !== undefined ? comp['@checks'] : comp.checks;
+    if (!Array.isArray(rawChecks) || rawChecks.length === 0) {
+      return { valid: true, failedCheck: null, validationError: undefined, resolvedChecks: [] };
+    }
+    const checkState = (evalCtx && evalCtx.checkState && typeof evalCtx.checkState === 'object')
+      ? evalCtx.checkState
+      : {
+          visiting: (evalCtx && evalCtx.visitingChecks instanceof Set) ? evalCtx.visitingChecks : new Set(),
+          cache: new Map(),
+          depth: 0,
+        };
+    const visitKey = `${comp.id}@${scope && Array.isArray(scope.base) ? scope.base.join('/') : ''}`;
+    if (checkState.cache.has(visitKey)) {
+      return checkState.cache.get(visitKey);
+    }
+    if (checkState.visiting.has(visitKey)) {
+      checkState.sawCycle = true;
+      return {
+        valid: false,
+        failedCheck: null,
+        validationError: 'Cyclic validation check',
+        resolvedChecks: [],
+      };
+    }
+    if (checkState.depth >= MAX_DEPTH) {
+      return {
+        valid: false,
+        failedCheck: null,
+        validationError: 'Validation check depth limit exceeded',
+        resolvedChecks: [],
+      };
+    }
+
+    const compCatalogId = comp['@catalogId'] !== undefined ? comp['@catalogId'] : comp.catalogId;
+    const baseCtx = evalCtx || this._buildEvalCtx(surface, {
+      catalogId: compCatalogId || surface.catalogId,
+      scope,
+      caller: 'renderer',
+      allowUserActivation: false,
+      checkState,
     });
+    const ctx = baseCtx.checkState === checkState
+      ? baseCtx
+      : Object.assign({}, baseCtx, { checkState, visitingChecks: checkState.visiting });
+
+    checkState.visiting.add(visitKey);
+    checkState.depth += 1;
+    const prevSawCycle = Boolean(checkState.sawCycle);
+    checkState.sawCycle = false;
+    let resolvedChecks;
+    try {
+      resolvedChecks = resolveDeep(rawChecks, surface.dataModel, scope, 0, new WeakSet(), ctx);
+    } finally {
+      checkState.visiting.delete(visitKey);
+      checkState.depth -= 1;
+    }
+    const subtreeSawCycle = Boolean(checkState.sawCycle);
+    checkState.sawCycle = prevSawCycle || subtreeSawCycle;
+
+    const failedCheck = resolvedChecks.find((c) => !toBool(c && c.condition));
+    let res;
+    if (!failedCheck) {
+      res = { valid: true, failedCheck: null, validationError: undefined, resolvedChecks };
+    } else {
+      const condMsg = (failedCheck.condition && typeof failedCheck.condition === 'object' && failedCheck.condition.message)
+        ? failedCheck.condition.message
+        : '';
+      const validationError = (failedCheck.message !== undefined && failedCheck.message !== null && failedCheck.message !== '')
+        ? failedCheck.message
+        : (condMsg || 'Validation failed');
+      res = { valid: false, failedCheck, validationError, resolvedChecks };
+    }
+    if (!subtreeSawCycle) {
+      checkState.cache.set(visitKey, res);
+    }
+    return res;
+  }
+
+  /**
+   * Checks whether the given component IDs on a surface pass all @checks
+   */
+  areComponentsValid(surfaceId, componentIds, scope = null, checkStateOrVisiting = null) {
+    const surface = this.surfaces.get(surfaceId);
+    if (!surface || !Array.isArray(componentIds)) return false;
+    const checkState = (checkStateOrVisiting && !(checkStateOrVisiting instanceof Set) && typeof checkStateOrVisiting === 'object')
+      ? checkStateOrVisiting
+      : {
+          visiting: checkStateOrVisiting instanceof Set ? checkStateOrVisiting : new Set(),
+          cache: new Map(),
+          depth: 0,
+        };
+    for (const id of componentIds) {
+      const comp = surface.components.get(id);
+      if (!comp) continue;
+      const compCatalogId = comp['@catalogId'] !== undefined ? comp['@catalogId'] : comp.catalogId;
+      const evalCtx = this._buildEvalCtx(surface, {
+        catalogId: compCatalogId || surface.catalogId,
+        scope,
+        caller: 'renderer',
+        allowUserActivation: false,
+        checkState,
+      });
+      const res = this._evaluateComponentChecks(surface, comp, scope, evalCtx);
+      if (!res.valid) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Validates and ingests component definitions atomically per component
+   */
+  _ingestComponents(surface, components) {
+    if (!Array.isArray(components)) return;
+    const surfaceId = surface.surfaceId;
+    if (!surface.reportedUnknown) surface.reportedUnknown = new Set();
+    if (!surface.reportedConflicts) surface.reportedConflicts = new Set();
+
+    components.forEach((rawComp, idx) => {
+      if (!rawComp || typeof rawComp !== 'object') {
+        this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, `/components/${idx}`, 'Component must be an object');
+        return;
+      }
+      if (!rawComp.id) {
+        this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, `/components/${idx}`, 'Component missing id');
+        return;
+      }
+      const comp = normalizeComponent(rawComp, surface.reportedConflicts, surfaceId);
+      const compName = comp.component;
+      const compCatalogId = comp['@catalogId'] !== undefined ? comp['@catalogId'] : comp.catalogId;
+      let rejectedByStrict = false;
+      if (this.strictCatalog && compCatalogId) {
+        const cat = this.catalogs.get(compCatalogId);
+        if (!cat || (surface.protocolVersion && cat.protocolVersion && surface.protocolVersion !== cat.protocolVersion)) {
+          this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, `/components/${comp.id}/@catalogId`, `CatalogError: Incompatible or unknown catalog '${compCatalogId}'`);
+          rejectedByStrict = true;
+        }
+      }
+      if (!rejectedByStrict && !this._isKnownComponentForSurface(surface, compName, compCatalogId)) {
+        const errKey = `${comp.id}:${compName}`;
+        if (!surface.reportedUnknown.has(errKey)) {
+          surface.reportedUnknown.add(errKey);
+          this.emitError(surfaceId, ErrorCodes.UNKNOWN_COMPONENT, `/components/${comp.id}/component`, `Unknown component: ${compName}`);
+        }
+        if (this.strictCatalog) {
+          rejectedByStrict = true;
+        }
+      }
+      if (rejectedByStrict) {
+        return;
+      }
+      surface.components.set(comp.id, comp);
+      if (comp.id === 'root') {
+        surface.rootId = 'root';
+      }
+    });
+  }
+
+  /**
+   * Checks whether a component name is known either in built-in Basic Catalog, custom components, or surface catalogs.
+   */
+  _isKnownComponentForSurface(surface, compName, explicitCatalogId) {
+    if (!compName) return true;
+    if (KNOWN_COMPONENTS.has(compName) || this.customComponents.has(compName)) {
+      return true;
+    }
+    if (explicitCatalogId && this.catalogs.has(explicitCatalogId)) {
+      const cat = this.catalogs.get(explicitCatalogId);
+      if (cat && cat.components && cat.components.has(compName)) {
+        if (!surface || !surface.protocolVersion || !cat.protocolVersion || surface.protocolVersion === cat.protocolVersion) {
+          return true;
+        }
+      }
+    }
+    if (surface && surface.catalogIds) {
+      for (const cid of surface.catalogIds) {
+        const cat = this.catalogs.get(cid);
+        if (cat && cat.components && cat.components.has(compName)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Validates caller-boundary constraints via shared resolveAndAuthorizeFunction
+   */
+  _checkCallerBoundary(fnItems, defaultCatalogId, surface, caller, allowUserActivation, explicitCallCatalog = false) {
+    for (const item of fnItems) {
+      const fnName = (item && typeof item === 'object') ? item.fnName : item;
+      if (!fnName) continue;
+      const isObj = Boolean(item && typeof item === 'object');
+      const itemHasExplicit = isObj && item.isExplicitCatalog !== undefined
+        ? Boolean(item.isExplicitCatalog)
+        : Boolean(isObj && item.catalogId !== undefined);
+      const effectiveCat = (isObj && item.catalogId !== undefined)
+        ? item.catalogId
+        : (defaultCatalogId !== undefined ? defaultCatalogId : (surface ? surface.catalogId : null));
+      const checkCtx = this._buildEvalCtx(surface, {
+        catalogId: effectiveCat,
+        caller,
+        allowUserActivation,
+        explicitCallCatalogId: itemHasExplicit || explicitCallCatalog,
+      });
+      const auth = resolveAndAuthorizeFunction(fnName, checkCtx);
+      if (!auth.allowed) {
+        return auth.reason;
+      }
+    }
+    return null;
   }
 
   /**
@@ -392,9 +1065,23 @@ class A2UIEngine {
   /**
    * Create standard structured error protocol message (renderer_to_agent.json#/$defs/error)
    */
-  createErrorMessage(surfaceId, code, path, message) {
+  createErrorMessage(surfaceId, code, path, message, options = {}) {
+    const resolvedCode = code || ErrorCodes.EXECUTION_ERROR;
+    const opts = options && typeof options === 'object' ? options : {};
+    const surfaceScopedCodes = new Set([
+      ErrorCodes.VALIDATION_FAILED,
+      ErrorCodes.UNALLOWED_PARENT,
+      ErrorCodes.UNALLOWED_CHILD,
+    ]);
+    if (opts.functionCallId && !surfaceScopedCodes.has(resolvedCode)) {
+      return this.wrapOutbound('error', {
+        code: resolvedCode,
+        message: message ? String(message) : '',
+        functionCallId: String(opts.functionCallId),
+      });
+    }
     const errorObj = {
-      code: code || ErrorCodes.EXECUTION_ERROR,
+      code: resolvedCode,
       surfaceId: surfaceId || 'unknown',
       path: path !== undefined && path !== null ? String(path) : '/',
       message: message ? String(message) : '',
@@ -402,8 +1089,8 @@ class A2UIEngine {
     return this.wrapOutbound('error', errorObj);
   }
 
-  emitError(surfaceId, code, path, message) {
-    const errorMsg = this.createErrorMessage(surfaceId, code, path, message);
+  emitError(surfaceId, code, path, message, options = {}) {
+    const errorMsg = this.createErrorMessage(surfaceId, code, path, message, options);
     this.dispatchOutbound(errorMsg);
     for (const listener of this.errorListeners) {
       try {
@@ -516,8 +1203,14 @@ class A2UIEngine {
     const surface = surfaceId ? this.surfaces.get(surfaceId) : null;
     const dataModel = surface ? surface.dataModel : {};
     const rawArgs = callFunction.args || {};
-    const args = resolveDeep(rawArgs, dataModel);
     const catalogId = callFunction['@catalogId'] || callFunction.catalogId || (surface ? surface.catalogId : undefined);
+    const evalCtx = this._buildEvalCtx(surface, {
+      surfaceId: surfaceId || (surface ? surface.surfaceId : undefined),
+      catalogId,
+      caller: 'renderer',
+      allowUserActivation: false,
+    });
+    const args = resolveDeep(rawArgs, dataModel, null, 0, new WeakSet(), evalCtx);
 
     const callPayload = {
       surfaceId: surfaceId || (surface ? surface.surfaceId : 'unknown'),
@@ -649,17 +1342,23 @@ class A2UIEngine {
       return this.emitError(surfaceId || 'unknown', ErrorCodes.VALIDATION_FAILED, '/functionCallId', 'Missing required functionCallId');
     }
 
-    // Idempotency guard: prevent duplicate side effects if same functionCallId is replayed
-    if (this.executedFunctionCalls.has(functionCallId)) {
+    // Idempotency guard: prevent duplicate side effects while in-flight or already completed
+    if (this.inFlightFunctionCalls.has(functionCallId) || this.executedFunctionCalls.has(functionCallId)) {
       return null;
     }
-    this.executedFunctionCalls.add(functionCallId);
-    if (this.executedFunctionCalls.size > 1000) {
-      const first = this.executedFunctionCalls.values().next().value;
-      this.executedFunctionCalls.delete(first);
-    }
+    this.inFlightFunctionCalls.add(functionCallId);
+
+    const recordCompletedCall = () => {
+      this.inFlightFunctionCalls.delete(functionCallId);
+      this.executedFunctionCalls.add(functionCallId);
+      if (this.executedFunctionCalls.size > 1000) {
+        const first = this.executedFunctionCalls.values().next().value;
+        this.executedFunctionCalls.delete(first);
+      }
+    };
 
     if (!callFunction || typeof callFunction !== 'object') {
+      recordCompletedCall();
       const errResp = this.createRendererFunctionErrorResponse(functionCallId, {
         code: ErrorCodes.EXECUTION_ERROR,
         message: 'Missing callFunction in callRendererFunction',
@@ -670,6 +1369,7 @@ class A2UIEngine {
 
     const fnName = callFunction['@call'] || callFunction.call || callFunction.name;
     if (!fnName) {
+      recordCompletedCall();
       const errResp = this.createRendererFunctionErrorResponse(functionCallId, {
         code: ErrorCodes.EXECUTION_ERROR,
         message: 'Missing function name in callFunction',
@@ -681,13 +1381,60 @@ class A2UIEngine {
     const surface = surfaceId ? this.surfaces.get(surfaceId) : null;
     const dataModel = surface ? surface.dataModel : {};
     const rawArgs = callFunction.args || {};
-    const args = resolveDeep(rawArgs, dataModel);
+    const explicitCatalogId = callFunction['@catalogId'] !== undefined
+      ? callFunction['@catalogId']
+      : callFunction.catalogId;
+    const hasExplicitCatalogId = explicitCatalogId !== undefined;
+
+    const topEvalCtx = this._buildEvalCtx(surface, {
+      surfaceId,
+      catalogId: hasExplicitCatalogId ? explicitCatalogId : (surface ? surface.catalogId : null),
+      caller: 'agent',
+      allowUserActivation: false,
+      explicitCallCatalogId: hasExplicitCatalogId,
+    });
+    const topAuth = resolveAndAuthorizeFunction(fnName, topEvalCtx);
+    if (!topAuth.allowed) {
+      recordCompletedCall();
+      const errResp = this.createRendererFunctionErrorResponse(functionCallId, {
+        code: ErrorCodes.INVALID_FUNCTION_CALL,
+        message: topAuth.reason,
+      });
+      this.dispatchOutbound(errResp);
+      return errResp;
+    }
+
+    const outerEffectiveCat = hasExplicitCatalogId ? explicitCatalogId : (surface ? surface.catalogId : undefined);
+    const calledSpecs = collectCalledFunctionSpecs(rawArgs, outerEffectiveCat, []);
+    const boundaryError = this._checkCallerBoundary(
+      calledSpecs,
+      surface ? surface.catalogId : undefined,
+      surface,
+      'agent',
+      false,
+      false
+    );
+    if (boundaryError) {
+      recordCompletedCall();
+      const errResp = this.createRendererFunctionErrorResponse(functionCallId, {
+        code: ErrorCodes.INVALID_FUNCTION_CALL,
+        message: boundaryError,
+      });
+      this.dispatchOutbound(errResp);
+      return errResp;
+    }
 
     const epoch = this._rendererCallEpoch;
     const isCurrent = () => !this._isDestroyed && this._rendererCallEpoch === epoch &&
       (!surfaceId || this.surfaces.get(surfaceId) === surface);
-    const handler = this.rendererFunctions.get(fnName);
+    const catalogHandler = topAuth.ownerCatalog
+      ? lookupCatalogHandler(topAuth.ownerCatalog, topAuth.normalizedName, fnName)
+      : null;
+    const handler = typeof catalogHandler === 'function'
+      ? catalogHandler
+      : this.rendererFunctions.get(fnName);
     if (!handler) {
+      recordCompletedCall();
       const errResp = this.createRendererFunctionErrorResponse(functionCallId, {
         code: ErrorCodes.UNKNOWN_FUNCTION,
         message: `Renderer function '${fnName}' not found`,
@@ -696,33 +1443,50 @@ class A2UIEngine {
       return errResp;
     }
 
+    const finishCall = (isError, payload) => {
+      recordCompletedCall();
+      if (!isCurrent()) return null;
+      const msg = isError
+        ? this.createRendererFunctionErrorResponse(functionCallId, payload)
+        : this.createRendererFunctionResponse(functionCallId, payload);
+      this.dispatchOutbound(msg);
+      return msg;
+    };
+
     try {
-      const result = handler(args, surfaceId, this);
+      const argEvalCtx = this._buildEvalCtx(surface, {
+        surfaceId,
+        catalogId: hasExplicitCatalogId ? explicitCatalogId : (surface ? surface.catalogId : null),
+        caller: 'agent',
+        allowUserActivation: false,
+        onBoundaryError: (reason) => {
+          throw new A2UIError(ErrorCodes.INVALID_FUNCTION_CALL, reason);
+        },
+      });
+      const args = resolveDeep(rawArgs, dataModel, null, 0, new WeakSet(), argEvalCtx);
+      const result = typeof catalogHandler === 'function'
+        ? catalogHandler(args, {
+            engine: this,
+            surfaceId,
+            catalogId: topAuth.ownerCatalog.catalogId,
+            dataModel,
+            scope: null,
+            caller: 'agent',
+            allowUserActivation: false,
+            argsResolved: true,
+          })
+        : handler(args, surfaceId, this);
 
       // Support asynchronous (Promise-returning) renderer functions
       if (result != null && typeof result.then === 'function') {
         return Promise.resolve(result)
-          .then((asyncRes) => {
-            if (!isCurrent()) return null;
-            const respMsg = this.createRendererFunctionResponse(functionCallId, asyncRes);
-            this.dispatchOutbound(respMsg);
-            return respMsg;
-          })
-          .catch((err) => {
-            if (!isCurrent()) return null;
-            const errResp = this.createRendererFunctionErrorResponse(functionCallId, err);
-            this.dispatchOutbound(errResp);
-            return errResp;
-          });
+          .then((asyncRes) => finishCall(false, asyncRes))
+          .catch((err) => finishCall(true, err));
       }
 
-      const respMsg = this.createRendererFunctionResponse(functionCallId, result);
-      this.dispatchOutbound(respMsg);
-      return respMsg;
+      return finishCall(false, result);
     } catch (err) {
-      const errResp = this.createRendererFunctionErrorResponse(functionCallId, err);
-      this.dispatchOutbound(errResp);
-      return errResp;
+      return finishCall(true, err);
     }
   }
 
@@ -766,7 +1530,7 @@ class A2UIEngine {
     const msgs = [];
     // Walk array envelopes iteratively: spread can overflow the argument stack,
     // and recursive process() calls let hostile nested envelopes exhaust it too.
-    const frames = [{ list: initialList, index: 0 }];
+    const frames = [{ list: initialList, index: 0, version: undefined }];
     while (frames.length > 0) {
       const frame = frames[frames.length - 1];
       if (frame.index >= frame.list.length) {
@@ -774,12 +1538,17 @@ class A2UIEngine {
         continue;
       }
       const m = frame.list[frame.index++];
+      const inheritedVersion = (m && typeof m === 'object' && !Array.isArray(m) && m.version !== undefined)
+        ? m.version
+        : frame.version;
       if (m && typeof m === 'object' && Array.isArray(m.agent_to_renderer)) {
         if (frames.length > MAX_DEPTH) {
           this.emitError('unknown', ErrorCodes.VALIDATION_FAILED, '/agent_to_renderer', 'Envelope nesting exceeds maximum depth');
           continue;
         }
-        frames.push({ list: m.agent_to_renderer, index: 0 });
+        frames.push({ list: m.agent_to_renderer, index: 0, version: inheritedVersion });
+      } else if (m && typeof m === 'object' && !Array.isArray(m) && m.version === undefined && inheritedVersion !== undefined) {
+        msgs.push(Object.assign({ version: inheritedVersion }, m));
       } else {
         msgs.push(m);
       }
@@ -847,19 +1616,48 @@ class A2UIEngine {
 
       // 1. createSurface
       if (raw.createSurface) {
-        const { surfaceId, components, dataModel, sendDataModel, theme } = raw.createSurface;
+        const { surfaceId, components, dataModel, sendDataModel, theme, protocolVersion } = raw.createSurface;
+        const rawMsgVersion = msg.version !== undefined ? msg.version : raw.version;
+        const normalizedMsgVersion = typeof rawMsgVersion === 'string' && rawMsgVersion.startsWith('v')
+          ? rawMsgVersion.slice(1)
+          : rawMsgVersion;
+        const effectiveProtocolVersion = protocolVersion !== undefined ? protocolVersion : normalizedMsgVersion;
         const catalogId = raw.createSurface['@catalogId'] !== undefined
           ? raw.createSurface['@catalogId'] : raw.createSurface.catalogId;
+        const rawCatalogIds = raw.createSurface['@catalogIds'] !== undefined
+          ? raw.createSurface['@catalogIds'] : raw.createSurface.catalogIds;
         if (!surfaceId) {
           this.emitError('unknown', ErrorCodes.VALIDATION_FAILED, '/createSurface/surfaceId', 'surfaceId is required');
           return null;
         }
 
+        if (theme && typeof theme === 'object' && this.warnDeprecatedTheme) {
+          console.warn('[A2UI] createSurface.theme is deprecated; prefer catalog-level styling tokens.');
+        }
+
+        if (this.strictCatalog && catalogId && !this.catalogs.has(catalogId)) {
+          this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, '/createSurface/catalogId', `CatalogError: Unknown catalog '${catalogId}'`);
+          return null;
+        }
+        if (this.strictCatalog && Array.isArray(rawCatalogIds)) {
+          for (const cid of rawCatalogIds) {
+            if (cid && !this.catalogs.has(cid)) {
+              this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, '/createSurface/catalogIds', `CatalogError: Unknown catalog '${cid}'`);
+              return null;
+            }
+          }
+        }
+
         let surface = this.surfaces.get(surfaceId);
         if (!surface) {
+          const catalogIds = new Set(Array.isArray(rawCatalogIds) ? rawCatalogIds : []);
+          if (catalogId) catalogIds.add(catalogId);
           surface = {
             surfaceId,
             catalogId,
+            catalogIds,
+            explicitCatalogIds: new Set(catalogIds),
+            ...(effectiveProtocolVersion !== undefined ? { protocolVersion: effectiveProtocolVersion } : {}),
             components: new Map(),
             instances: new Map(),
             dataModel: {},
@@ -871,12 +1669,48 @@ class A2UIEngine {
           };
           this.surfaces.set(surfaceId, surface);
         } else {
-          if (catalogId !== undefined) surface.catalogId = catalogId;
+          if (!surface.catalogIds) {
+            surface.catalogIds = new Set();
+            if (surface.catalogId) surface.catalogIds.add(surface.catalogId);
+          }
+          if (!surface.explicitCatalogIds) {
+            surface.explicitCatalogIds = new Set();
+            if (surface.catalogId) surface.explicitCatalogIds.add(surface.catalogId);
+          }
+          if (catalogId !== undefined) {
+            surface.catalogId = catalogId;
+            if (catalogId) {
+              surface.catalogIds.add(catalogId);
+              surface.explicitCatalogIds.add(catalogId);
+            }
+          }
+          if (Array.isArray(rawCatalogIds)) {
+            for (const cid of rawCatalogIds) {
+              surface.catalogIds.add(cid);
+              if (cid) surface.explicitCatalogIds.add(cid);
+            }
+          }
+          if (effectiveProtocolVersion !== undefined) {
+            surface.protocolVersion = effectiveProtocolVersion;
+          }
           if (sendDataModel !== undefined) {
             surface.sendDataModel = Boolean(sendDataModel);
           }
           if (theme && typeof theme === 'object') {
             surface.theme = theme;
+          }
+        }
+        // Propagate any already-registered compatible catalogs (matching protocolVersion, compatibleCatalogIds, or propagateToAllSurfaces)
+        for (const [cid, cat] of this.catalogs.entries()) {
+          const versionMatch =
+            cat.protocolVersion !== undefined &&
+            surface.protocolVersion !== undefined &&
+            cat.protocolVersion === surface.protocolVersion;
+          const compatMatch =
+            Array.isArray(cat.compatibleCatalogIds) &&
+            cat.compatibleCatalogIds.some((id) => surface.catalogId === id || surface.catalogIds.has(id));
+          if (cat.propagateToAllSurfaces || versionMatch || compatMatch) {
+            surface.catalogIds.add(cid);
           }
         }
         if (!surface.reportedUnknown) {
@@ -897,29 +1731,7 @@ class A2UIEngine {
           surface.dataModel = Object.assign({}, surface.dataModel, safeData);
         }
         if (Array.isArray(components)) {
-          components.forEach((rawComp, idx) => {
-            if (!rawComp || typeof rawComp !== 'object') {
-              this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, `/components/${idx}`, 'Component must be an object');
-              return;
-            }
-            if (!rawComp.id) {
-              this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, `/components/${idx}`, 'Component missing id');
-              return;
-            }
-            const comp = normalizeComponent(rawComp, surface.reportedConflicts, surfaceId);
-            const compName = comp.component;
-            if (compName && !KNOWN_COMPONENTS.has(compName) && !this.customComponents.has(compName)) {
-              const errKey = `${comp.id}:${compName}`;
-              if (!surface.reportedUnknown.has(errKey)) {
-                surface.reportedUnknown.add(errKey);
-                this.emitError(surfaceId, ErrorCodes.UNKNOWN_COMPONENT, `/components/${comp.id}/component`, `Unknown component: ${compName}`);
-              }
-            }
-            surface.components.set(comp.id, comp);
-            if (comp.id === 'root') {
-              surface.rootId = 'root';
-            }
-          });
+          this._ingestComponents(surface, components);
         }
         return surfaceId;
       }
@@ -932,37 +1744,9 @@ class A2UIEngine {
           this.emitError(surfaceId || 'unknown', ErrorCodes.VALIDATION_FAILED, '/', `Surface '${surfaceId}' not found`);
           return null;
         }
-        if (!surface.reportedUnknown) {
-          surface.reportedUnknown = new Set();
-        }
-        if (!surface.reportedConflicts) {
-          surface.reportedConflicts = new Set();
-        }
 
         if (Array.isArray(components)) {
-          components.forEach((rawComp, idx) => {
-            if (!rawComp || typeof rawComp !== 'object') {
-              this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, `/components/${idx}`, 'Component must be an object');
-              return;
-            }
-            if (!rawComp.id) {
-              this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, `/components/${idx}`, 'Component missing id');
-              return;
-            }
-            const comp = normalizeComponent(rawComp, surface.reportedConflicts, surfaceId);
-            const compName = comp.component;
-            if (compName && !KNOWN_COMPONENTS.has(compName) && !this.customComponents.has(compName)) {
-              const errKey = `${comp.id}:${compName}`;
-              if (!surface.reportedUnknown.has(errKey)) {
-                surface.reportedUnknown.add(errKey);
-                this.emitError(surfaceId, ErrorCodes.UNKNOWN_COMPONENT, `/components/${comp.id}/component`, `Unknown component: ${compName}`);
-              }
-            }
-            surface.components.set(comp.id, comp);
-            if (comp.id === 'root') {
-              surface.rootId = 'root';
-            }
-          });
+          this._ingestComponents(surface, components);
         }
         return surfaceId;
       }
@@ -1037,6 +1821,7 @@ class A2UIEngine {
     // Clear instance registry and rebuild
     surface.instances = new Map();
     const dataModel = surface.dataModel;
+    const treeCheckState = { visiting: new Set(), cache: new Map(), depth: 0 };
     let nodeCount = 0;
 
     const buildNode = (componentId, depth = 0, scope = null, instanceSuffix = '', ancestors = new Set()) => {
@@ -1057,6 +1842,15 @@ class A2UIEngine {
       const comp = surface.components.get(componentId);
       if (!comp) return null;
 
+      const compCatalogId = comp['@catalogId'] !== undefined ? comp['@catalogId'] : comp.catalogId;
+      const evalCtx = this._buildEvalCtx(surface, {
+        catalogId: compCatalogId || surface.catalogId,
+        scope,
+        caller: 'renderer',
+        allowUserActivation: false,
+        checkState: treeCheckState,
+      });
+
       nodeCount++;
       const nextAncestors = new Set(ancestors).add(ancestorKey);
       const instanceId = instanceSuffix ? `${comp.id}_${instanceSuffix}` : comp.id;
@@ -1066,7 +1860,7 @@ class A2UIEngine {
 
       const node = {
         id: instanceId,
-        uiKey: String(instanceId).replace(/[^a-zA-Z0-9_]/g, '_'),
+        uiKey: encodeUiKey(instanceId),
         sourceId: comp.id,
         component: comp.component,
         variant: comp.variant || 'default',
@@ -1102,6 +1896,7 @@ class A2UIEngine {
         'subtitle',
         'artist',
         'poster',
+        'posterUrl',
         'address',
         'description',
         'placeholder',
@@ -1110,23 +1905,65 @@ class A2UIEngine {
       ];
       for (const p of resolvableProps) {
         if (comp[p] !== undefined) {
-          node[p] = resolveValue(comp[p], dataModel, scope);
+          const resolved = resolveValue(comp[p], dataModel, scope, evalCtx);
+          node[p] = DYNAMIC_STRING_PROPS.has(p) ? coerceDynamicString(resolved) : resolved;
         }
       }
 
       // A2UI 1.0 component envelope properties with deep binding resolution
       if (comp['@catalogId'] !== undefined || comp.catalogId !== undefined) {
         const catVal = comp['@catalogId'] !== undefined ? comp['@catalogId'] : comp.catalogId;
-        node.catalogId = resolveValue(catVal, dataModel, scope);
+        node.catalogId = coerceDynamicString(resolveValue(catVal, dataModel, scope, evalCtx));
       }
       if (comp['@accessibility'] !== undefined || comp.accessibility !== undefined) {
         const a11yVal = comp['@accessibility'] !== undefined ? comp['@accessibility'] : comp.accessibility;
-        node.accessibility = resolveDeep(a11yVal, dataModel, scope);
+        const resolvedA11y = resolveDeep(a11yVal, dataModel, scope, 0, new WeakSet(), evalCtx);
+        if (resolvedA11y && typeof resolvedA11y === 'object') {
+          const clonedA11y = Object.assign({}, resolvedA11y);
+          if (clonedA11y.label !== undefined) {
+            clonedA11y.label = coerceDynamicString(clonedA11y.label);
+          }
+          if (clonedA11y.description !== undefined) {
+            clonedA11y.description = coerceDynamicString(clonedA11y.description);
+          }
+          node.accessibility = clonedA11y;
+        } else {
+          node.accessibility = resolvedA11y;
+        }
       }
       if (comp['@metadata'] !== undefined || comp.metadata !== undefined) {
         const metaVal = comp['@metadata'] !== undefined ? comp['@metadata'] : comp.metadata;
-        node.metadata = resolveDeep(metaVal, dataModel, scope);
+        node.metadata = resolveDeep(metaVal, dataModel, scope, 0, new WeakSet(), evalCtx);
       }
+
+      const extractBoundPointer = (rawPropVal) => {
+        if (!isPathBinding(rawPropVal)) return null;
+        const rawPath = rawPropVal['@path'] !== undefined ? rawPropVal['@path'] : rawPropVal.path;
+        if (typeof rawPath !== 'string') return null;
+        if (rawPath === '' && !(scope && Array.isArray(scope.base) && scope.base.length > 0)) {
+          return null;
+        }
+        const segs = resolveSegs(rawPath, scope);
+        if (segs.some((s) => s === '__proto__' || s === 'prototype' || s === 'constructor')) {
+          return null;
+        }
+        return toPointer(segs);
+      };
+      const boundPaths = Object.create(null);
+
+      const resolveActionItemList = (rawList) => rawList.map((entry) => {
+        if (!entry || typeof entry !== 'object') {
+          return resolveValue(entry, dataModel, scope, evalCtx);
+        }
+        const copy = {};
+        for (const k of Object.keys(entry)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          copy[k] = k === 'action'
+            ? entry.action
+            : resolveDeep(entry[k], dataModel, scope, 0, new WeakSet(), evalCtx);
+        }
+        return copy;
+      });
 
       // Detect and flag custom extension components (micro-level generics mechanism)
       const isCustomComponent = this.customComponents.has(comp.component) || !KNOWN_COMPONENTS.has(comp.component);
@@ -1146,7 +1983,13 @@ class A2UIEngine {
             continue;
           }
           if (!ENGINE_RESERVED.has(propKey)) {
-            const resolvedVal = resolveDeep(propVal, dataModel, scope);
+            const propPointer = extractBoundPointer(propVal);
+            if (propPointer) {
+              boundPaths[propKey] = propPointer;
+            }
+            const resolvedVal = (propKey === 'actions' || propKey === 'options') && Array.isArray(propVal)
+              ? resolveActionItemList(propVal)
+              : resolveDeep(propVal, dataModel, scope, 0, new WeakSet(), evalCtx);
             node.props[propKey] = resolvedVal;
             // Flatten to top of node to simplify WXML template data binding
             if (node[propKey] === undefined) {
@@ -1185,79 +2028,115 @@ class A2UIEngine {
         }
       }
 
-      // Default Button variant aligned with spec: OutlinedButton
-      if (node.component === 'Button' && !node.variant) {
-        node.variant = 'outlined';
+      // Button variant normalization: supports 'default', 'primary', 'borderless', 'outlined'
+      if (node.component === 'Button') {
+        if (!comp.variant) {
+          node.variant = node.variant || 'default';
+        }
       }
 
-      // Icon glyph symbol mapping (aligned with Basic Catalog icon system)
+      // Video posterUrl <-> poster normalization (v1.0 posterUrl or legacy poster)
+      if (node.component === 'Video') {
+        const rawPoster = comp.posterUrl !== undefined ? comp.posterUrl : comp.poster;
+        if (rawPoster !== undefined) {
+          const resolvedPoster = coerceDynamicString(resolveValue(rawPoster, dataModel, scope, evalCtx));
+          node.posterUrl = resolvedPoster;
+          node.poster = resolvedPoster;
+        }
+      }
+
+      // Divider axis normalization ('horizontal' | 'vertical', default 'horizontal')
+      if (node.component === 'Divider') {
+        const rawAxis = comp.axis !== undefined
+          ? coerceDynamicString(resolveValue(comp.axis, dataModel, scope, evalCtx))
+          : 'horizontal';
+        node.axis = rawAxis === 'vertical' ? 'vertical' : 'horizontal';
+      }
+
+      // Icon glyph symbol & svgPath mapping (aligned with Basic Catalog 58+ standard icons)
       if (node.component === 'Icon') {
-        const iconName = String(node.name || '');
-        const iconMap = {
-          skipPrevious: '⏮',
-          skipNext: '⏭',
-          play: '▶',
-          pause: '⏸',
-          star: '⭐',
-          check: '✅',
-          close: '✕',
-          flight: '✈️',
-          calendar: '📅',
-          time: '🕒',
-          location: '📍',
-          email: '✉️',
-          phone: '📞',
-          send: '✈️',
-          search: '🔍',
-          settings: '⚙️',
-          music: '🎵',
-          favorite: '❤️',
-          heart: '❤️',
-          share: '↗️',
-          person: '👤'
-        };
-        node.iconGlyph = iconMap[iconName] || iconMap[iconName.toLowerCase()] || '✦';
+        if (node.name && typeof node.name === 'object' && node.name.svgPath !== undefined) {
+          const resolvedSvgPath = coerceDynamicString(resolveValue(node.name.svgPath, dataModel, scope, evalCtx));
+          const safeSvgPath = typeof resolvedSvgPath === 'string'
+            ? resolvedSvgPath.replace(/[^0-9a-zA-Z\s.,+-]/g, '').trim()
+            : '';
+          node.svgPath = safeSvgPath;
+          const svgXml = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="${safeSvgPath}"/></svg>`;
+          node.svgDataUri = `data:image/svg+xml;utf8,${encodeURIComponent(svgXml)}`;
+          node.iconGlyph = '';
+        } else {
+          if (node.name !== undefined) {
+            node.name = coerceDynamicString(node.name);
+          }
+          const iconName = String(node.name || '');
+          node.iconGlyph = ICON_MAP[iconName] || ICON_MAP_LOWER[iconName.toLowerCase()] || '✦';
+        }
+      } else if (node.name !== undefined) {
+        node.name = coerceDynamicString(node.name);
       }
 
       // value and valuePath resolution (calculates absolute JSON Pointer for two-way binding)
       if (comp.value !== undefined) {
-        node.value = resolveValue(comp.value, dataModel, scope);
-        if (comp.value && typeof comp.value === 'object') {
-          const rawPath = comp.value['@path'] !== undefined ? comp.value['@path'] : comp.value.path;
-          if (rawPath !== undefined) {
-            const segs = resolveSegs(rawPath, scope);
-            node.valuePath = toPointer(segs);
-          }
+        node.value = resolveValue(comp.value, dataModel, scope, evalCtx);
+        const valPointer = extractBoundPointer(comp.value);
+        if (valPointer) {
+          boundPaths.value = valPointer;
+          node.valuePath = valPointer;
         }
       }
-      if (comp.valuePath) {
+      if (typeof comp.valuePath === 'string' && comp.valuePath.length > 0) {
         const segs = resolveSegs(comp.valuePath, scope);
-        node.valuePath = toPointer(segs);
+        if (!segs.some((s) => s === '__proto__' || s === 'prototype' || s === 'constructor')) {
+          node.valuePath = toPointer(segs);
+        }
       }
 
       // CheckBox specific (spec supports boolean state in value or checked)
       if (comp.checked !== undefined) {
-        node.checked = toBool(resolveValue(comp.checked, dataModel, scope));
-        if (comp.checked && typeof comp.checked === 'object' && !node.valuePath) {
-          const rawPath = comp.checked['@path'] !== undefined ? comp.checked['@path'] : comp.checked.path;
-          if (rawPath !== undefined) {
-            const segs = resolveSegs(rawPath, scope);
-            node.valuePath = toPointer(segs);
+        node.checked = toBool(resolveValue(comp.checked, dataModel, scope, evalCtx));
+        const chkPointer = extractBoundPointer(comp.checked);
+        if (chkPointer) {
+          boundPaths.checked = chkPointer;
+          if (!node.valuePath) {
+            node.valuePath = chkPointer;
           }
         }
       } else if (comp.component === 'CheckBox' && node.value !== undefined) {
         node.checked = toBool(node.value);
       }
 
-      // Slider specific (spec is steps, fallback to step)
-      if (comp.min !== undefined) node.min = Number(resolveValue(comp.min, dataModel, scope)) || 0;
-      if (comp.max !== undefined) node.max = Number(resolveValue(comp.max, dataModel, scope)) || 100;
-      const stepVal = comp.steps !== undefined ? comp.steps : comp.step;
-      if (stepVal !== undefined) node.step = Number(resolveValue(stepVal, dataModel, scope)) || 1;
+      if (!node.valuePath) {
+        const fallbackProp = ['selectedValues', 'inputText', 'open'].find((p) => boundPaths[p]);
+        if (fallbackProp) {
+          node.valuePath = boundPaths[fallbackProp];
+        }
+      }
+      if (Object.keys(boundPaths).length > 0) {
+        node.boundPaths = boundPaths;
+      }
 
-      // ChoicePicker / Select specific
-      if (comp.options !== undefined) {
-        node.options = resolveDeep(comp.options, dataModel, scope);
+      // Slider specific (spec is steps, fallback to step; avoid coercing DateTimeInput string min/max or losing 0)
+      if (comp.component !== 'DateTimeInput') {
+        const parseFiniteNum = (raw, fallback) => {
+          const val = resolveValue(raw, dataModel, scope, evalCtx);
+          if (val === '' || val === null || val === undefined || typeof val === 'boolean') return fallback;
+          const n = Number(val);
+          return Number.isFinite(n) ? n : fallback;
+        };
+        if (comp.min !== undefined) node.min = parseFiniteNum(comp.min, 0);
+        if (comp.max !== undefined) node.max = parseFiniteNum(comp.max, 100);
+        const stepVal = comp.steps !== undefined ? comp.steps : comp.step;
+        if (stepVal !== undefined) node.step = parseFiniteNum(stepVal, 1);
+      }
+
+      // ChoicePicker / Select / Chips options (avoid re-evaluating .action in custom options)
+      if (comp.options !== undefined && !(node.isCustom && node.options !== undefined)) {
+        node.options = Array.isArray(comp.options)
+          ? resolveActionItemList(comp.options)
+          : resolveDeep(comp.options, dataModel, scope, 0, new WeakSet(), evalCtx);
+      }
+      if (comp.component === 'ChoicePicker') {
+        node.filterable = toBool(resolveValue(comp.filterable, dataModel, scope, evalCtx));
       }
       if (comp.component === 'ChoicePicker' && Array.isArray(node.options)) {
         // Official v1.0 spec: variant = "multipleSelection" | "mutuallyExclusive"
@@ -1317,7 +2196,7 @@ class A2UIEngine {
         node.isChoiceArray = true;
       }
 
-      // DateTimeInput specific (CR-C5 & M5: full support for enableDate and enableTime and ISO to local time)
+      // DateTimeInput specific (CR-C5 & M5: full support for enableDate, enableTime, min/max bounds, and ISO to local time)
       if (comp.component === 'DateTimeInput') {
         node.enableDate = comp.enableDate !== false;
         node.enableTime = Boolean(comp.enableTime);
@@ -1332,36 +2211,33 @@ class A2UIEngine {
         }
         node.timezone = tz;
 
-        if (rawDateStr) {
-          const parsedDate = new Date(rawDateStr);
-          const isIsoFormat = !isNaN(parsedDate.getTime()) && (rawDateStr.includes('T') || rawDateStr.includes('Z'));
-          node.isIso = isIsoFormat;
+        const parsedVal = parseDateTimeParts(rawDateStr);
+        node.dateValue = parsedVal.date;
+        node.timeValue = parsedVal.time;
+        node.timeSec = parsedVal.timeSec;
+        node.isIso = parsedVal.isIso;
 
-          if (isIsoFormat) {
-            // Convert to local time string (M5)
-            const Y = parsedDate.getFullYear();
-            const M = String(parsedDate.getMonth() + 1).padStart(2, '0');
-            const D = String(parsedDate.getDate()).padStart(2, '0');
-            const hh = String(parsedDate.getHours()).padStart(2, '0');
-            const mm = String(parsedDate.getMinutes()).padStart(2, '0');
-            const ss = String(parsedDate.getSeconds()).padStart(2, '0');
-            node.dateValue = `${Y}-${M}-${D}`;
-            node.timeValue = `${hh}:${mm}`;
-            node.timeSec = ss;
-          } else if (rawDateStr.includes(':') && !rawDateStr.includes('T')) {
-            node.dateValue = '';
-            node.timeValue = rawDateStr.slice(0, 5);
-            node.timeSec = '00';
-          } else {
-            node.dateValue = rawDateStr;
-            node.timeValue = '';
-            node.timeSec = '00';
-          }
-        } else {
-          node.dateValue = '';
-          node.timeValue = '';
-          node.timeSec = '00';
-          node.isIso = false;
+        if (comp.min !== undefined) {
+          const minVal = coerceDynamicString(resolveValue(comp.min, dataModel, scope, evalCtx));
+          node.min = minVal;
+          const minParts = parseDateTimeParts(minVal);
+          node.minDate = minParts.date;
+          node.boundMinDate = minParts.date;
+          node.boundMinTime = minParts.time;
+          node.minTime = (!node.enableDate || !minParts.date || !parsedVal.date || parsedVal.date === minParts.date)
+            ? minParts.time
+            : '';
+        }
+        if (comp.max !== undefined) {
+          const maxVal = coerceDynamicString(resolveValue(comp.max, dataModel, scope, evalCtx));
+          node.max = maxVal;
+          const maxParts = parseDateTimeParts(maxVal);
+          node.maxDate = maxParts.date;
+          node.boundMaxDate = maxParts.date;
+          node.boundMaxTime = maxParts.time;
+          node.maxTime = (!node.enableDate || !maxParts.date || !parsedVal.date || parsedVal.date === maxParts.date)
+            ? maxParts.time
+            : '';
         }
       }
 
@@ -1385,17 +2261,13 @@ class A2UIEngine {
       // Validation checks and Button disabled state (CR-N6 / CR-4: failed check sets disabled: true on Button; extracts first failed check message as validationError on input fields, does not disable input)
       let disabled = false;
       if (comp.disabled !== undefined) {
-        disabled = toBool(resolveValue(comp.disabled, dataModel, scope));
+        disabled = toBool(resolveValue(comp.disabled, dataModel, scope, evalCtx));
       }
-      const rawChecks = comp['@checks'] !== undefined ? comp['@checks'] : comp.checks;
-      if (rawChecks && Array.isArray(rawChecks)) {
-        const resolvedChecks = resolveDeep(rawChecks, dataModel, scope);
-        node.checks = resolvedChecks;
-        const failedCheck = resolvedChecks.find((c) => !toBool(c.condition));
-        if (failedCheck) {
-          node.validationError = (failedCheck.message !== undefined && failedCheck.message !== null && failedCheck.message !== '')
-            ? failedCheck.message
-            : 'Validation failed';
+      const checkRes = this._evaluateComponentChecks(surface, comp, scope, evalCtx);
+      if (checkRes.resolvedChecks.length > 0) {
+        node.checks = checkRes.resolvedChecks;
+        if (!checkRes.valid) {
+          node.validationError = checkRes.validationError;
           // Only Button is disabled on failed check; input fields allow editing to fix validation
           if (comp.component === 'Button') {
             disabled = true;
@@ -1460,7 +2332,7 @@ class A2UIEngine {
       // Case D: Tabs container resolution (keeps children aligned with tabs indices, CR-N7)
       if (Array.isArray(comp.tabs)) {
         node.tabs = comp.tabs.map((tab, tIdx) => {
-          const tabTitle = resolveValue(tab.title, dataModel, scope) || `Tab ${tIdx + 1}`;
+          const tabTitle = coerceDynamicString(resolveValue(tab.title, dataModel, scope, evalCtx)) || `Tab ${tIdx + 1}`;
           let contentNode = null;
           if (tab.child) {
             contentNode = buildNode(tab.child, depth + 1, scope, `${instanceSuffix}_tab_${tIdx}`, nextAncestors);
@@ -1538,13 +2410,13 @@ class A2UIEngine {
   }
 
   /**
-   * Creates standard A2UI v1.0 client event structure (Renderer-to-Agent, CR-C1)
+   * Resolves a surface component & optional scoped instance by instanceId
    */
-  createActionMessage(surfaceId, instanceId) {
+  _resolveComponentInstance(surfaceId, instanceId) {
     const surface = this.surfaces.get(surfaceId);
     if (!surface) return null;
 
-    let inst = surface.instances.get(instanceId);
+    const inst = surface.instances.get(instanceId);
     let comp = inst ? inst.comp : surface.components.get(instanceId);
     if (!comp && typeof instanceId === 'string') {
       let longestMatch = '';
@@ -1555,26 +2427,47 @@ class A2UIEngine {
         }
       }
     }
-    if (!comp || !comp.action) return null;
+    return { surface, inst, comp };
+  }
 
-    const actionDef = comp.action;
+  /**
+   * Creates standard A2UI v1.0 client event structure (Renderer-to-Agent, CR-C1)
+   */
+  createActionMessage(surfaceId, instanceId, customContext = null, actionOverride = null) {
+    const resolved = this._resolveComponentInstance(surfaceId, instanceId);
+    if (!resolved || !resolved.comp) return null;
+    const { surface, inst, comp } = resolved;
+    const actionDef = actionOverride || comp.action;
+    if (!actionDef) return null;
+
     const eventDef = actionDef.event || actionDef;
     const eventName = eventDef.name || 'click';
     const rawContext = eventDef.context || {};
     const scope = inst ? inst.scope : null;
+    const compCatalogId = comp['@catalogId'] !== undefined ? comp['@catalogId'] : comp.catalogId;
+    const evalCtx = this._buildEvalCtx(surface, {
+      catalogId: compCatalogId || surface.catalogId,
+      scope,
+      caller: 'renderer',
+      allowUserActivation: false,
+    });
 
-    const resolvedContext = resolveDeep(rawContext, surface.dataModel, scope);
+    const resolvedContext = resolveDeep(rawContext, surface.dataModel, scope, 0, new WeakSet(), evalCtx);
+    const mergedContext = (customContext && typeof customContext === 'object')
+      ? Object.assign({}, resolvedContext, customContext)
+      : resolvedContext;
 
     const action = {
       name: eventName,
       surfaceId,
       sourceComponentId: comp.id,
       timestamp: new Date().toISOString(),
-      context: resolvedContext,
+      context: mergedContext,
     };
 
-    if (eventDef.userMessage != null) {
-      action.userMessage = resolveValue(eventDef.userMessage, surface.dataModel, scope);
+    const rawUserMessage = eventDef.userMessage != null ? eventDef.userMessage : actionDef.userMessage;
+    if (rawUserMessage != null) {
+      action.userMessage = coerceDynamicString(resolveValue(rawUserMessage, surface.dataModel, scope, evalCtx));
     }
 
     if (surface.sendDataModel && surface.dataModel !== undefined) {
@@ -1590,12 +2483,108 @@ class A2UIEngine {
   }
 
   /**
+   * Execute component Action (supports v1.0 Action.functionCall under user activation, or delegates Action.event)
+   */
+  executeAction(surfaceId, instanceId, customContext = null, actionOverride = null) {
+    const resolved = this._resolveComponentInstance(surfaceId, instanceId);
+    if (!resolved || !resolved.comp) return null;
+    const { surface, inst, comp } = resolved;
+
+    const actionDef = actionOverride || comp.action;
+    if (!actionDef) return null;
+    if (actionDef.functionCall && typeof actionDef.functionCall === 'object') {
+      const fc = actionDef.functionCall;
+      const fnName = fc['@call'] !== undefined ? fc['@call'] : (fc.call !== undefined ? fc.call : fc.name);
+      if (!fnName) return null;
+
+      const scope = inst ? inst.scope : null;
+      const compCatalogId = comp['@catalogId'] !== undefined ? comp['@catalogId'] : comp.catalogId;
+      const explicitCatalogId = fc['@catalogId'] !== undefined ? fc['@catalogId'] : fc.catalogId;
+      const hasExplicitCallCat = explicitCatalogId !== undefined;
+      const outerErr = this._checkCallerBoundary(
+        [{ fnName, catalogId: hasExplicitCallCat ? explicitCatalogId : compCatalogId, isExplicitCatalog: hasExplicitCallCat }],
+        compCatalogId,
+        surface,
+        'renderer',
+        true,
+        false
+      );
+      if (outerErr) {
+        this.emitError(surfaceId, ErrorCodes.INVALID_FUNCTION_CALL, `/components/${comp.id}/action/functionCall`, outerErr);
+        return null;
+      }
+      const nestedInheritedCat = hasExplicitCallCat ? explicitCatalogId : (compCatalogId || surface.catalogId);
+      const nestedSpecs = collectCalledFunctionSpecs(fc.args || {}, nestedInheritedCat, []);
+      const nestedErr = this._checkCallerBoundary(
+        nestedSpecs,
+        compCatalogId,
+        surface,
+        'renderer',
+        true,
+        false
+      );
+      if (nestedErr) {
+        this.emitError(surfaceId, ErrorCodes.INVALID_FUNCTION_CALL, `/components/${comp.id}/action/functionCall`, nestedErr);
+        return null;
+      }
+
+      let caughtBoundary = null;
+      const evalCtx = this._buildEvalCtx(surface, {
+        catalogId: explicitCatalogId || compCatalogId || surface.catalogId,
+        scope,
+        caller: 'renderer',
+        allowUserActivation: true,
+        explicitCallCatalogId: hasExplicitCallCat,
+        onBoundaryError: (reason) => {
+          caughtBoundary = reason;
+        },
+      });
+      let result;
+      try {
+        result = evaluateFunction(fnName, fc.args || {}, surface.dataModel, scope, evalCtx);
+      } catch (err) {
+        const errCode = (err instanceof A2UIError && err.code) ? err.code : ErrorCodes.EXECUTION_ERROR;
+        this.emitError(surfaceId, errCode, `/components/${comp.id}/action/functionCall`, err && err.message ? err.message : String(err));
+        return null;
+      }
+      if (caughtBoundary) {
+        this.emitError(surfaceId, ErrorCodes.INVALID_FUNCTION_CALL, `/components/${comp.id}/action/functionCall`, caughtBoundary);
+        return null;
+      }
+      if (result != null && typeof result.then === 'function') {
+        return Promise.resolve(result).then((resolvedResult) => ({
+          type: 'functionCall',
+          functionName: fnName,
+          result: resolvedResult,
+          surfaceId,
+          sourceComponentId: comp.id,
+        }));
+      }
+      return {
+        type: 'functionCall',
+        functionName: fnName,
+        result,
+        surfaceId,
+        sourceComponentId: comp.id,
+      };
+    }
+
+    return this.createActionMessage(surfaceId, instanceId, customContext, actionOverride);
+  }
+
+  /**
    * Backward compatible invocation entry
    */
   createEventMessage(surfaceId, eventName, rawContext = {}, scope = null) {
     const surface = this.surfaces.get(surfaceId);
     const dataModel = surface ? surface.dataModel : {};
-    const context = resolveDeep(rawContext, dataModel, scope);
+    const evalCtx = this._buildEvalCtx(surface, {
+      surfaceId,
+      scope,
+      caller: 'renderer',
+      allowUserActivation: false,
+    });
+    const context = resolveDeep(rawContext, dataModel, scope, 0, new WeakSet(), evalCtx);
 
     const action = {
       name: eventName,
@@ -1646,14 +2635,23 @@ class A2UIEngine {
   }
 
   /**
-   * Dispatch Action message to outbound listener
+   * Execute and/or dispatch component Action through a single unified path
    */
-  dispatchAction(surfaceId, instanceId) {
-    const msg = this.createActionMessage(surfaceId, instanceId);
-    if (msg) {
-      this.dispatchOutbound(msg);
+  dispatchAction(surfaceId, instanceId, customContext = null) {
+    const res = this.executeAction(surfaceId, instanceId, customContext);
+    if (!res) return null;
+    if (typeof res.then === 'function') {
+      return res.then((resolved) => {
+        if (!resolved || resolved.type === 'functionCall') return resolved;
+        this.dispatchOutbound(resolved);
+        return resolved;
+      });
     }
-    return msg;
+    if (res.type === 'functionCall') {
+      return res;
+    }
+    this.dispatchOutbound(res);
+    return res;
   }
 
   /**
@@ -1661,9 +2659,20 @@ class A2UIEngine {
    */
   clear() {
     this._rendererCallEpoch++;
+    this.inFlightFunctionCalls.clear();
     this.executedFunctionCalls.clear();
     this._rejectPendingCalls(ErrorCodes.CANCELLED);
+    const clearedIds = Array.from(this.surfaces.keys());
     this.surfaces.clear();
+    for (const sId of clearedIds) {
+      for (const listener of this.listeners) {
+        try {
+          listener(sId, null);
+        } catch (e) {
+          console.error('Listener notify error:', e);
+        }
+      }
+    }
   }
 
   /**
@@ -1673,12 +2682,14 @@ class A2UIEngine {
     this._isDestroyed = true;
     this._rejectPendingCalls(ErrorCodes.DISPOSED);
     this.outboundListener = null;
+    this.inFlightFunctionCalls.clear();
     this.executedFunctionCalls.clear();
     this.surfaces.clear();
     this.listeners.clear();
     this.outboundListeners.clear();
     this.errorListeners.clear();
     this.rendererFunctions.clear();
+    this.customFunctions.clear();
     this.customComponents.clear();
     this.catalogs.clear();
     this._storage.clear();
@@ -1693,6 +2704,7 @@ module.exports = {
   ErrorCodes,
   KNOWN_COMPONENTS,
   createRendererCapabilities,
+  encodeUiKey,
   toPropertyPath,
   computeTreePatches,
 };

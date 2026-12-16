@@ -1,0 +1,318 @@
+<view wx:if="{{node && node.visible !== false}}" class="a2ui-fn-root">
+
+  <!-- 1. Badge -->
+  <view wx:if="{{node.component === 'Badge'}}" class="a2ui-fn-badge-host">
+    <block wx:if="{{node.children && node.children.length > 0}}">
+      <view class="a2ui-fn-badge-anchor">
+        <a2ui-node-slot node="{{node.children[0]}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" scope="{{scope}}" generic:a2ui-custom-node="a2ui-custom-node" />
+        <view wx:if="{{node.variant === 'small'}}" class="a2ui-fn-badge-dot" style="{{badgeStyle}}" />
+        <view wx:else class="a2ui-fn-badge-pill a2ui-fn-badge-overlay" style="{{badgeStyle}}">
+          <text class="a2ui-fn-badge-text">{{badgeText}}</text>
+        </view>
+      </view>
+    </block>
+    <block wx:else>
+      <view wx:if="{{node.variant === 'small'}}" class="a2ui-fn-badge-dot" style="{{badgeStyle}}" />
+      <view wx:elif="{{node.variant === 'label'}}" class="a2ui-fn-badge-label" style="{{badgeStyle}}">
+        <text wx:if="{{iconGlyph}}" class="a2ui-fn-badge-icon">{{iconGlyph}}</text>
+        <text class="a2ui-fn-badge-text">{{badgeText}}</text>
+      </view>
+      <view wx:else class="a2ui-fn-badge-pill" style="{{badgeStyle}}">
+        <text class="a2ui-fn-badge-text">{{badgeText}}</text>
+      </view>
+    </block>
+  </view>
+
+  <!-- 2. ProgressIndicator -->
+  <view wx:elif="{{node.component === 'ProgressIndicator'}}" class="a2ui-fn-progress">
+    <view wx:if="{{node.variant === 'circular'}}" class="a2ui-fn-spinner-wrap">
+      <view
+        class="a2ui-fn-spinner {{node.behavior === 'indeterminate' ? 'a2ui-fn-spinner-anim' : ''}}"
+        style="border-top-color: {{resolvedAccentColor}};"
+      />
+      <text wx:if="{{node.behavior !== 'indeterminate'}}" class="a2ui-fn-progress-pct">{{progressPercent}}%</text>
+    </view>
+    <view wx:else class="a2ui-fn-linear-wrap">
+      <view wx:if="{{node.behavior === 'indeterminate'}}" class="a2ui-fn-linear-track">
+        <view class="a2ui-fn-linear-indet" style="background: {{resolvedAccentColor}};" />
+      </view>
+      <progress
+        wx:else
+        class="a2ui-fn-linear-native"
+        percent="{{progressPercent}}"
+        activeColor="{{resolvedAccentColor}}"
+        backgroundColor="#e2e8f0"
+        stroke-width="6"
+        border-radius="6"
+        active
+      />
+    </view>
+  </view>
+
+  <!-- 3. Banner -->
+  <block wx:elif="{{node.component === 'Banner'}}">
+    <view wx:if="{{!bannerDismissed}}" class="a2ui-fn-banner" style="{{bannerStyle}}">
+      <view class="a2ui-fn-banner-main">
+        <image wx:if="{{node.image}}" class="a2ui-fn-banner-img" src="{{node.image}}" mode="aspectFit" />
+        <text wx:elif="{{bannerIconGlyph}}" class="a2ui-fn-banner-icon">{{bannerIconGlyph}}</text>
+        <view class="a2ui-fn-banner-content">
+          <text wx:if="{{node.title}}" class="a2ui-fn-banner-title">{{node.title}}</text>
+          <text wx:if="{{node.text}}" class="a2ui-fn-banner-text">{{node.text}}</text>
+          <view wx:if="{{node.children && node.children.length > 0}}" class="a2ui-fn-banner-children">
+            <block wx:for="{{node.children}}" wx:key="id">
+              <a2ui-node-slot node="{{item}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" scope="{{scope}}" generic:a2ui-custom-node="a2ui-custom-node" />
+            </block>
+          </view>
+        </view>
+        <view wx:if="{{node.closeButton}}" class="a2ui-fn-banner-close" bindtap="onBannerClose">✕</view>
+      </view>
+      <view wx:if="{{bannerActions.length > 0}}" class="a2ui-fn-banner-actions">
+        <button
+          wx:for="{{bannerActions}}"
+          wx:key="label"
+          size="mini"
+          class="a2ui-fn-banner-btn"
+          data-index="{{index}}"
+          bindtap="onBannerActionTap"
+        >{{item.label}}</button>
+      </view>
+    </view>
+  </block>
+
+  <!-- 4. Dialog -->
+  <view wx:elif="{{node.component === 'Dialog'}}" class="a2ui-fn-dialog-host">
+    <view wx:if="{{node.triggerNode}}" class="a2ui-fn-dialog-trigger" bindtap="onDialogOpen">
+      <a2ui-node-slot node="{{node.triggerNode}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" scope="{{scope}}" generic:a2ui-custom-node="a2ui-custom-node" />
+    </view>
+    <view wx:if="{{dialogOpen}}" class="a2ui-fn-dialog-scrim" bindtap="onDialogClose">
+      <view class="a2ui-fn-dialog-card {{node.variant === 'full-screen' ? 'a2ui-fn-dialog-full' : ''}}" catchtap="noop">
+        <view class="a2ui-fn-dialog-header">
+          <text wx:if="{{iconGlyph}}" class="a2ui-fn-dialog-icon">{{iconGlyph}}</text>
+          <text wx:if="{{node.title}}" class="a2ui-fn-dialog-title">{{node.title}}</text>
+          <view class="a2ui-fn-dialog-close" bindtap="onDialogClose">✕</view>
+        </view>
+        <view class="a2ui-fn-dialog-body">
+          <text wx:if="{{node.supportingText || node.description}}" class="a2ui-fn-dialog-desc">{{node.supportingText || node.description}}</text>
+          <block wx:if="{{dialogBodyChildren.length > 0}}">
+            <block wx:for="{{dialogBodyChildren}}" wx:key="id">
+              <a2ui-node-slot node="{{item}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" scope="{{scope}}" generic:a2ui-custom-node="a2ui-custom-node" />
+            </block>
+          </block>
+        </view>
+        <view class="a2ui-fn-dialog-footer">
+          <block wx:if="{{dialogObjectActions.length > 0}}">
+            <button
+              wx:for="{{dialogObjectActions}}"
+              wx:key="label"
+              size="mini"
+              class="a2ui-fn-dialog-btn {{index === dialogObjectActions.length - 1 ? 'a2ui-fn-dialog-btn-primary' : ''}}"
+              data-index="{{index}}"
+              bindtap="onDialogActionTap"
+            >{{item.label}}</button>
+          </block>
+          <block wx:else>
+            <button size="mini" class="a2ui-fn-dialog-btn" bindtap="onDialogClose">{{node.dismissText || 'Cancel'}}</button>
+            <button wx:if="{{node.action}}" size="mini" class="a2ui-fn-dialog-btn a2ui-fn-dialog-btn-primary" bindtap="onDialogConfirm">{{node.confirmText || 'Confirm'}}</button>
+          </block>
+        </view>
+      </view>
+    </view>
+  </view>
+
+  <!-- 5. ButtonGroup -->
+  <view
+    wx:elif="{{node.component === 'ButtonGroup'}}"
+    class="a2ui-fn-btn-group a2ui-fn-btn-group-{{node.variant || 'standard'}} {{node.direction === 'vertical' ? 'a2ui-fn-btn-group-col' : ''}}"
+  >
+    <block wx:for="{{node.children}}" wx:key="id">
+      <a2ui-node-slot node="{{item}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" scope="{{scope}}" generic:a2ui-custom-node="a2ui-custom-node" />
+    </block>
+  </view>
+
+  <!-- 6. IconButton -->
+  <button
+    wx:elif="{{node.component === 'IconButton'}}"
+    class="a2ui-fn-icon-btn a2ui-fn-icon-btn-{{node.variant || 'standard'}} {{node.selected ? 'a2ui-fn-icon-btn-selected' : ''}} {{node.disabled ? 'a2ui-fn-disabled' : ''}}"
+    disabled="{{node.disabled}}"
+    style="{{node.variant === 'filled' ? ('background:' + resolvedAccentColor + '; color:#fff;') : ('color:' + resolvedAccentColor + ';')}}"
+    bindtap="onIconButtonTap"
+  >
+    <text class="a2ui-fn-icon-glyph">{{iconGlyph}}</text>
+  </button>
+
+  <!-- 7. SegmentedButton -->
+  <view
+    wx:elif="{{node.component === 'SegmentedButton'}}"
+    class="a2ui-fn-segmented {{node.disabled ? 'a2ui-fn-disabled' : ''}}"
+  >
+    <view
+      wx:for="{{normalizedOptions}}"
+      wx:key="value"
+      class="a2ui-fn-segment {{item.selected ? 'a2ui-fn-segment-active' : ''}}"
+      style="{{item.selected ? ('background:' + resolvedAccentColor + '; color:#fff;') : ''}}"
+      data-value="{{item.value}}"
+      bindtap="onSegmentTap"
+    >
+      <text wx:if="{{item.iconGlyph}}" class="a2ui-fn-segment-icon">{{item.iconGlyph}}</text>
+      <text class="a2ui-fn-segment-label">{{item.label}}</text>
+    </view>
+  </view>
+
+  <!-- 8. Chips -->
+  <view wx:elif="{{node.component === 'Chips'}}" class="a2ui-fn-chips">
+    <view
+      wx:for="{{normalizedOptions}}"
+      wx:key="value"
+      class="a2ui-fn-chip {{item.selected ? 'a2ui-fn-chip-active' : ''}} {{item.disabled ? 'a2ui-fn-disabled' : ''}}"
+      style="{{item.selected ? ('border-color:' + resolvedAccentColor + '; color:' + resolvedAccentColor + ';') : ''}}"
+      data-index="{{index}}"
+      bindtap="onChipTap"
+    >
+      <text wx:if="{{item.iconGlyph}}" class="a2ui-fn-chip-icon">{{item.iconGlyph}}</text>
+      <text class="a2ui-fn-chip-label">{{item.label}}</text>
+      <text wx:if="{{item.hasClose}}" class="a2ui-fn-chip-close">✕</text>
+    </view>
+  </view>
+
+  <!-- 9. Datepicker -->
+  <view wx:elif="{{node.component === 'Datepicker'}}" class="a2ui-fn-field">
+    <text wx:if="{{node.label}}" class="a2ui-fn-label">{{node.label}}</text>
+    <view class="a2ui-fn-picker-row">
+      <picker
+        class="a2ui-fn-picker"
+        mode="date"
+        value="{{dateValue}}"
+        start="{{node.minDate || ''}}"
+        end="{{node.maxDate || ''}}"
+        disabled="{{node.disabled}}"
+        bindchange="onDateChange"
+      >
+        <view class="a2ui-fn-picker-box {{node.disabled ? 'a2ui-fn-disabled' : ''}}">
+          <text class="a2ui-fn-picker-val">{{dateValue || node.placeholder || 'YYYY-MM-DD'}}</text>
+          <text class="a2ui-fn-picker-icon">📅</text>
+        </view>
+      </picker>
+      <picker
+        class="a2ui-fn-picker-end"
+        wx:if="{{node.variant === 'range-picker' || node.variant === 'range-input'}}"
+        mode="date"
+        value="{{endDateValue}}"
+        start="{{dateValue || node.minDate || ''}}"
+        end="{{node.maxDate || ''}}"
+        disabled="{{node.disabled}}"
+        bindchange="onEndDateChange"
+      >
+        <view class="a2ui-fn-picker-box {{node.disabled ? 'a2ui-fn-disabled' : ''}}">
+          <text class="a2ui-fn-picker-val">{{endDateValue || 'End Date'}}</text>
+          <text class="a2ui-fn-picker-icon">📅</text>
+        </view>
+      </picker>
+    </view>
+    <text wx:if="{{node.validationError}}" class="a2ui-fn-error">{{node.validationError}}</text>
+  </view>
+
+  <!-- 10. Timepicker -->
+  <view wx:elif="{{node.component === 'Timepicker'}}" class="a2ui-fn-field">
+    <text wx:if="{{node.label}}" class="a2ui-fn-label">{{node.label}}</text>
+    <picker
+      class="a2ui-fn-picker"
+      mode="time"
+      value="{{timeValue}}"
+      disabled="{{node.disabled}}"
+      bindchange="onTimeChange"
+    >
+      <view class="a2ui-fn-picker-box {{node.disabled ? 'a2ui-fn-disabled' : ''}}">
+        <text class="a2ui-fn-picker-val">{{timeValue || node.placeholder || 'HH:MM'}}</text>
+        <text class="a2ui-fn-picker-icon">🕒</text>
+      </view>
+    </picker>
+    <text wx:if="{{node.validationError}}" class="a2ui-fn-error">{{node.validationError}}</text>
+  </view>
+
+  <!-- 11. OptionSelector -->
+  <view wx:elif="{{node.component === 'OptionSelector'}}" class="a2ui-fn-field">
+    <text wx:if="{{node.label}}" class="a2ui-fn-label">{{node.label}}</text>
+    <checkbox-group wx:if="{{node.multiSelect}}" class="a2ui-fn-opt-multi" bindchange="onOptionMultiChange">
+      <label wx:for="{{normalizedOptions}}" wx:key="value" class="a2ui-fn-opt-item">
+        <checkbox value="{{item.value}}" checked="{{item.selected}}" disabled="{{node.disabled}}" color="{{resolvedAccentColor}}" />
+        <text class="a2ui-fn-opt-text">{{item.label}}</text>
+      </label>
+    </checkbox-group>
+    <picker
+      class="a2ui-fn-picker"
+      wx:else
+      mode="selector"
+      range="{{selectorLabels}}"
+      value="{{selectorIndex}}"
+      disabled="{{node.disabled}}"
+      bindchange="onOptionPickerChange"
+    >
+      <view class="a2ui-fn-picker-box {{node.disabled ? 'a2ui-fn-disabled' : ''}}">
+        <text class="a2ui-fn-picker-val">{{selectorDisplayLabel}}</text>
+        <text class="a2ui-fn-picker-icon">▾</text>
+      </view>
+    </picker>
+    <text wx:if="{{node.validationError}}" class="a2ui-fn-error">{{node.validationError}}</text>
+  </view>
+
+  <!-- 12. RadioButton -->
+  <view wx:elif="{{node.component === 'RadioButton'}}" class="a2ui-fn-field">
+    <text wx:if="{{node.label}}" class="a2ui-fn-label">{{node.label}}</text>
+    <radio-group class="a2ui-fn-radio-group" bindchange="onRadioChange">
+      <label wx:for="{{normalizedOptions}}" wx:key="value" class="a2ui-fn-radio-item {{node.disabled ? 'a2ui-fn-disabled' : ''}}">
+        <radio value="{{item.value}}" checked="{{item.checked}}" disabled="{{node.disabled}}" color="{{resolvedAccentColor}}" />
+        <text class="a2ui-fn-radio-label">{{item.label}}</text>
+      </label>
+    </radio-group>
+    <text wx:if="{{node.validationError}}" class="a2ui-fn-error">{{node.validationError}}</text>
+  </view>
+
+  <!-- 13. Search -->
+  <view wx:elif="{{node.component === 'Search'}}" class="a2ui-fn-search {{node.disabled ? 'a2ui-fn-disabled' : ''}}">
+    <view class="a2ui-fn-search-bar">
+      <text class="a2ui-fn-search-icon">{{iconGlyph}}</text>
+      <input
+        class="a2ui-fn-search-input"
+        value="{{searchQuery}}"
+        placeholder="{{node.supportingText || node.placeholder || 'Search...'}}"
+        disabled="{{node.disabled}}"
+        confirm-type="search"
+        bindinput="onSearchInput"
+        bindconfirm="onSearchSubmit"
+        bindcompositionstart="onCompositionStart"
+        bindcompositionend="onSearchCompositionEnd"
+      />
+      <text wx:if="{{searchQuery && !node.disabled}}" class="a2ui-fn-search-clear" bindtap="onSearchClear">✕</text>
+    </view>
+  </view>
+
+  <!-- 14. Switch -->
+  <view wx:elif="{{node.component === 'Switch'}}" class="a2ui-fn-switch-row {{node.disabled ? 'a2ui-fn-disabled' : ''}}">
+    <text wx:if="{{node.label}}" class="a2ui-fn-switch-label">{{node.label}}</text>
+    <switch
+      class="a2ui-fn-switch-ctrl"
+      checked="{{switchChecked}}"
+      disabled="{{node.disabled}}"
+      color="{{resolvedAccentColor}}"
+      bindchange="onSwitchChange"
+    />
+  </view>
+
+  <!-- 15. Foundation Checkbox alias -->
+  <view wx:elif="{{node.component === 'Checkbox'}}" class="a2ui-fn-field">
+    <checkbox-group bindchange="onCheckboxChange">
+      <label class="a2ui-fn-opt-item">
+        <checkbox value="checked" checked="{{switchChecked}}" disabled="{{node.disabled}}" color="{{resolvedAccentColor}}" />
+        <text wx:if="{{node.label}}" class="a2ui-fn-opt-text">{{node.label}}</text>
+      </label>
+    </checkbox-group>
+  </view>
+
+  <!-- Fallback for unknown custom components with children -->
+  <view wx:elif="{{node.children && node.children.length > 0}}" class="a2ui-fn-children">
+    <block wx:for="{{node.children}}" wx:key="id">
+      <a2ui-node-slot node="{{item}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" scope="{{scope}}" generic:a2ui-custom-node="a2ui-custom-node" />
+    </block>
+  </view>
+
+</view>

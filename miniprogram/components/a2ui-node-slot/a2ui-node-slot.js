@@ -1,7 +1,11 @@
+const { a2uiNodeEventsBehavior } = require('../../core/a2ui-node-events-behavior');
+
 Component({
+  behaviors: [a2uiNodeEventsBehavior],
+
   options: {
     virtualHost: true,
-    styleIsolation: 'apply-shared',
+    styleIsolation: 'shared',
   },
 
   properties: {

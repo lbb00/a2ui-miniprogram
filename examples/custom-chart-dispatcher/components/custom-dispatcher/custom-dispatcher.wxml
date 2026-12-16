@@ -1,0 +1,76 @@
+<view wx:if="{{node && node.visible !== false}}" class="custom-disp-root">
+
+  <!-- 1. Pure MiniProgram Chart Renderer (VegaChart / BarChart / LineChart) -->
+  <view wx:if="{{mode === 'chart'}}" class="custom-chart-card">
+    <view class="custom-chart-header">
+      <text wx:if="{{node.title}}" class="custom-chart-title">{{node.title}}</text>
+      <text class="custom-chart-badge">{{node.component}}</text>
+    </view>
+
+    <view wx:if="{{chartPoints.length === 0}}" class="custom-chart-empty">
+      <text>No chart data</text>
+    </view>
+
+    <!-- BarChart / VegaChart bar mode -->
+    <view wx:elif="{{chartKind === 'bar'}}" class="custom-bar-grid">
+      <view
+        wx:for="{{chartPoints}}"
+        wx:key="index"
+        class="custom-bar-col {{selectedIndex === index ? 'custom-bar-col-active' : ''}}"
+        data-index="{{index}}"
+        bindtap="onChartPointTap"
+      >
+        <text class="custom-bar-val">{{item.value}}</text>
+        <view class="custom-bar-track">
+          <view
+            class="custom-bar-fill"
+            style="height: {{item.heightPct}}%; background: {{accentColor}};"
+          />
+        </view>
+        <text class="custom-bar-label">{{item.label}}</text>
+      </view>
+    </view>
+
+    <!-- LineChart / VegaChart line mode -->
+    <view wx:else class="custom-line-grid">
+      <view
+        wx:for="{{chartPoints}}"
+        wx:key="index"
+        class="custom-line-col {{selectedIndex === index ? 'custom-line-col-active' : ''}}"
+        data-index="{{index}}"
+        bindtap="onChartPointTap"
+      >
+        <view class="custom-line-stage">
+          <view class="custom-line-guide" style="height: {{item.bottomPct}}%;" />
+          <view
+            class="custom-line-dot"
+            style="bottom: {{item.bottomPct}}%; background: {{accentColor}};"
+          />
+          <text class="custom-line-val" style="bottom: {{item.bottomPct}}%;">{{item.value}}</text>
+        </view>
+        <text class="custom-bar-label">{{item.label}}</text>
+      </view>
+    </view>
+  </view>
+
+  <!-- 2. Foundation Catalog Delegation -->
+  <a2ui-foundation-node
+    wx:elif="{{mode === 'foundation'}}"
+    node="{{node}}"
+    surfaceId="{{surfaceId}}"
+    uiState="{{uiState}}"
+    scope="{{scope}}"
+    generic:a2ui-custom-node="custom-dispatcher"
+  />
+
+  <!-- 3. Generic Fallback -->
+  <view wx:else class="custom-fallback-box">
+    <text class="custom-fallback-label">&lt;{{node.component || 'CustomNode'}} /&gt;</text>
+    <view wx:if="{{node.children && node.children.length > 0}}" class="custom-fallback-children">
+      <block wx:for="{{node.children}}" wx:key="id">
+        <a2ui-node-slot node="{{item}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" scope="{{scope}}" generic:a2ui-custom-node="custom-dispatcher" />
+      </block>
+    </view>
+  </view>
+
+</view>

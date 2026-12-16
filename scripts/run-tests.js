@@ -27,6 +27,7 @@ const TEST_SUITES = [
   'rpc-capabilities.test.js',
   'deep-tree-and-rpc.test.js',
   'v10-protocol-and-rpc.test.js',
+  'v10-latest-alignment.test.js',
   'pr5-adversarial.test.js',
 
   // 3. Security defenses and penetration tests
@@ -40,6 +41,11 @@ const TEST_SUITES = [
   'stepper-and-switch.test.js',
   'picker-modal-hardening.test.js',
   'layout-markdown-horizontal.test.js',
+  'basic-v1-components.test.js',
+  'foundation-catalog.test.js',
+  'arch-contract-regression.test.js',
+  'round2-lifecycle-regression.test.js',
+  'round3-security-boundary-regression.test.js',
 
   // 5. Rendering architecture, performance and visual specs
   'performance-architecture.test.js',

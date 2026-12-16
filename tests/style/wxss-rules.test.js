@@ -138,6 +138,9 @@ console.log('\n👉 [7/8] Verify Markdown and Row adaptive layout specifications
 assert.ok(rules['.a2ui-code'], 'Missing .a2ui-code inline code style');
 assert.ok(rules['.a2ui-link'], 'Missing .a2ui-link hyperlink style');
 assert.ok(rules['.a2ui-row-item'], 'Missing .a2ui-row-item layout container');
+assert.ok(rules['.a2ui-row-item.a2ui-item-flex'], 'Missing .a2ui-row-item.a2ui-item-flex');
+assert.strictEqual(rules['.a2ui-row-item.a2ui-item-flex']['min-width'], '0');
+assert.strictEqual(rules['.a2ui-row-item.a2ui-item-flex']['overflow'], 'hidden');
 assert.ok(rules['.a2ui-list-horizontal'], 'Missing .a2ui-list-horizontal horizontal scroll container');
 assert.strictEqual(rules['.a2ui-list-horizontal']['display'], 'flex');
 assert.strictEqual(rules['.a2ui-list-horizontal']['flex-direction'], 'row');

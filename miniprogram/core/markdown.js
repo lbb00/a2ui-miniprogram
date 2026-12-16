@@ -25,6 +25,50 @@ function sanitizeUrl(url) {
   return escapeHtml(decoded);
 }
 
+function findNextMarkdownLink(str, fromIndex = 0) {
+  let i = fromIndex;
+  while (i < str.length) {
+    const openBracket = str.indexOf('[', i);
+    if (openBracket === -1) return null;
+    const closeBracket = str.indexOf(']', openBracket + 1);
+    if (closeBracket === -1) return null;
+    if (closeBracket > openBracket + 1 && str[closeBracket + 1] === '(') {
+      const closeParen = str.indexOf(')', closeBracket + 2);
+      if (closeParen === -1) return null;
+      if (closeParen > closeBracket + 2) {
+        return {
+          start: openBracket,
+          textStart: openBracket + 1,
+          textEnd: closeBracket,
+          urlStart: closeBracket + 2,
+          urlEnd: closeParen,
+          end: closeParen + 1,
+        };
+      }
+    }
+    i = closeBracket + 1;
+  }
+  return null;
+}
+
+function replaceMarkdownLinks(str) {
+  if (!str || !str.includes('[')) return str;
+  let out = '';
+  let last = 0;
+  let match = findNextMarkdownLink(str, 0);
+  while (match) {
+    out += str.slice(last, match.start);
+    const linkText = str.slice(match.textStart, match.textEnd);
+    const url = str.slice(match.urlStart, match.urlEnd);
+    const safeUrl = sanitizeUrl(url);
+    out += `<span class="a2ui-link" data-href="${safeUrl}">${linkText}</span>`;
+    last = match.end;
+    match = findNextMarkdownLink(str, last);
+  }
+  if (last === 0) return str;
+  return out + str.slice(last);
+}
+
 /**
  * Check if text contains markdown syntax
  */
@@ -38,7 +82,7 @@ function hasMarkdown(text) {
   if (/\*\*[^*]+?\*\*/.test(text)) return true; // **bold**
   if (/~~[^~]+?~~/.test(text)) return true;     // ~~del~~
   if (/`[^`]+?`/.test(text)) return true;       // `code`
-  if (/\[[^\]]+?\]\([^)]+?\)/.test(text)) return true; // [link](url)
+  if (findNextMarkdownLink(text, 0) !== null) return true; // [link](url) in linear O(N) time
   if (/(?:^|[^*])\*[^*\s][^*]*?\*(?!\*)/.test(text)) return true; // *italic*
   if (/(?:^|[^\w])_[^_\s][^_]*?_(?=[^\w]|$)/.test(text)) return true; // _italic_
 
@@ -69,11 +113,8 @@ function parseInline(rawText) {
   // 2. Escape any raw HTML tags to prevent XSS
   text = escapeHtml(text);
 
-  // 3. Links: [text](url) -> <span class="a2ui-link" data-href="url">text</span>
-  text = text.replace(/\[([^\]]+?)\]\(([^)]+?)\)/g, (_, linkText, url) => {
-    const safeUrl = sanitizeUrl(url);
-    return `<span class="a2ui-link" data-href="${safeUrl}">${linkText}</span>`;
-  });
+  // 3. Links: [text](url) -> <span class="a2ui-link" data-href="url">text</span> (linear O(N) scan)
+  text = replaceMarkdownLinks(text);
 
   // 4. Bold + Italic: ***text*** or ___text___
   text = text.replace(/\*\*\*([^*]+?)\*\*\*/g, '<strong><em>$1</em></strong>');

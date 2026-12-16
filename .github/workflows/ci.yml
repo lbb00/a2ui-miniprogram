@@ -29,6 +29,9 @@ jobs:
       - name: Run code linter (oxlint)
         run: npm run lint
 
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+
       - name: Run unit & regression test suites
         run: npm test
 
