@@ -331,7 +331,7 @@ async function testFoundationNodeComponent() {
   setupDomEnvironment();
   const simulate = require('miniprogram-simulate');
   const compPath = path.resolve(__dirname, '../miniprogram/components/a2ui-foundation-node/a2ui-foundation-node');
-  const compId = simulate.load(compPath, { rootPath: path.resolve(__dirname, '../miniprogram') });
+  const compId = simulate.load(compPath, { rootPath: path.resolve(__dirname, '../') });
 
   const renderAttached = (id, props) => {
     const comp = simulate.render(id, props);
