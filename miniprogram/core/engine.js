@@ -11,6 +11,7 @@ const {
   BUILTIN_BASIC_CATALOG,
   extractTemplateFunctionNames,
   isPathBinding,
+  isFunctionCall,
   resolveValue,
   resolveDeep,
   coerceDynamicString,
@@ -21,7 +22,7 @@ const {
   openUrl,
   createRendererCapabilities
 } = require('./data-model');
-const { parsePointer, toPointer, getIn, setIn, resolveSegs, toPropertyPath, computeTreePatches, encodeUiKey } = require('./pointer');
+const { FORBIDDEN_KEYS, parsePointer, toPointer, getIn, setIn, resolveSegs, toPropertyPath, computeTreePatches, encodeUiKey } = require('./pointer');
 const { hasMarkdown, parseMarkdown } = require('./markdown');
 
 const MAX_DEPTH = 32;
@@ -170,68 +171,45 @@ function parseDateTimeParts(rawStr) {
 }
 
 /**
- * Recursively collects function names referenced via @call, call, or ${...} in arguments
+ * Collects executable function call references using the same traversal and predicate semantics as resolveDeep().
  */
-function collectCalledFunctions(val, out = new Set(), seen = new WeakSet()) {
+function collectCalledFunctionSpecs(val, inheritedCatalogId = undefined, out = [], seen = new WeakSet(), depth = 0) {
   if (val == null) return out;
   if (typeof val === 'string') {
-    return extractTemplateFunctionNames(val, out);
-  }
-  if (typeof val !== 'object') return out;
-  if (seen.has(val)) return out;
-  seen.add(val);
-
-  if (typeof val['@call'] === 'string') {
-    const name = val['@call'];
-    out.add(name.startsWith('@') ? name.slice(1) : name);
-  } else if (typeof val.call === 'string') {
-    const name = val.call;
-    out.add(name.startsWith('@') ? name.slice(1) : name);
-  }
-
-  if (Array.isArray(val)) {
-    for (const item of val) {
-      collectCalledFunctions(item, out, seen);
-    }
-  } else {
-    for (const k of Object.keys(val)) {
-      collectCalledFunctions(val[k], out, seen);
-    }
-  }
-  return out;
-}
-
-function collectCalledFunctionSpecs(val, inheritedCatalogId = undefined, out = [], seen = new WeakSet()) {
-  if (val == null) return out;
-  if (typeof val === 'string') {
-    const strFns = collectCalledFunctions(val, new Set(), seen);
+    const strFns = extractTemplateFunctionNames(val, new Set());
     for (const fn of strFns) {
       out.push({ fnName: fn, catalogId: inheritedCatalogId, isExplicitCatalog: false });
     }
     return out;
   }
-  if (typeof val !== 'object') return out;
-  if (seen.has(val)) return out;
+  if (typeof val !== 'object' || depth > MAX_DEPTH || seen.has(val)) return out;
   seen.add(val);
 
-  let nextInherited = inheritedCatalogId;
-  if (typeof val['@call'] === 'string' || typeof val.call === 'string') {
+  if (isPathBinding(val, true)) {
+    return out;
+  }
+
+  if (isFunctionCall(val)) {
     const rawName = typeof val['@call'] === 'string' ? val['@call'] : val.call;
     const fnName = rawName.startsWith('@') ? rawName.slice(1) : rawName;
     const hasOwnCat = val['@catalogId'] !== undefined || val.catalogId !== undefined;
     const catId = val['@catalogId'] !== undefined ? val['@catalogId'] : val.catalogId;
     const effectiveCat = hasOwnCat ? catId : inheritedCatalogId;
     out.push({ fnName, catalogId: effectiveCat, isExplicitCatalog: hasOwnCat });
-    nextInherited = effectiveCat;
+    if (val.args && typeof val.args === 'object') {
+      collectCalledFunctionSpecs(val.args, effectiveCat, out, seen, depth + 1);
+    }
+    return out;
   }
 
   if (Array.isArray(val)) {
     for (const item of val) {
-      collectCalledFunctionSpecs(item, nextInherited, out, seen);
+      collectCalledFunctionSpecs(item, inheritedCatalogId, out, seen, depth + 1);
     }
   } else {
     for (const k of Object.keys(val)) {
-      collectCalledFunctionSpecs(val[k], nextInherited, out, seen);
+      if (FORBIDDEN_KEYS.has(k)) continue;
+      collectCalledFunctionSpecs(val[k], inheritedCatalogId, out, seen, depth + 1);
     }
   }
   return out;

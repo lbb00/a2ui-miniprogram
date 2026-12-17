@@ -1381,6 +1381,43 @@ async function run() {
     assert.strictEqual(roundFn({ value: 1e300, decimals: 10 }), 1e300);
   });
 
+  await check('41. strictCatalog caller boundary uses isFunctionCall semantics so business { call, label } data passes', () => {
+    const engine = new A2UIEngine({ strictCatalog: true });
+    engine.addCatalog('cat_contact', {
+      protocolVersion: '1.0',
+      functions: [{ name: 'saveContact', allowedCallers: ['agent'] }],
+    });
+    engine.registerRendererFunction('saveContact', (args) => args);
+    engine.process({ version: '1.0', createSurface: { surfaceId: 's_contact', catalogId: 'cat_contact', dataModel: { x: 'ok' } } });
+
+    const ok = engine.callRendererFunction({
+      surfaceId: 's_contact',
+      functionCallId: 'fc_contact_ok',
+      callFunction: {
+        '@call': 'saveContact',
+        args: {
+          contact: { call: 'phone', label: 'Work' },
+          ref: { '@path': '/x', call: 'ignored' },
+        },
+      },
+    });
+    assert.strictEqual(ok.rendererFunctionResponse.error, undefined, `Unexpected error: ${JSON.stringify(ok.rendererFunctionResponse.error)}`);
+    assert.deepStrictEqual(ok.rendererFunctionResponse.value, {
+      contact: { call: 'phone', label: 'Work' },
+      ref: 'ok',
+    });
+
+    const blockedLegacy = engine.callRendererFunction({
+      surfaceId: 's_contact',
+      functionCallId: 'fc_contact_bad_legacy',
+      callFunction: {
+        '@call': 'saveContact',
+        args: { bad: { call: 'undeclaredFn', args: { x: 1 } } },
+      },
+    });
+    assert.strictEqual(blockedLegacy.rendererFunctionResponse.error.code, ErrorCodes.INVALID_FUNCTION_CALL);
+  });
+
   console.log(`\nSummary: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

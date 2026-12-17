@@ -275,7 +275,7 @@ function isPathBinding(val, strict = false) {
  * Checks if value is an A2UI function call binding object (1.0 @call or 0.9 call)
  */
 function isFunctionCall(val) {
-  if (!val || typeof val !== 'object') return false;
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
   if (typeof val['@call'] === 'string') return true;
   if (typeof val.call === 'string') {
     const keys = Object.keys(val);
