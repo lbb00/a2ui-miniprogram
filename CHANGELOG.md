@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0
+
+### Minor Changes
+
+- 464653f: Add `subscribeInvalidation()` for deferred render tree evaluation on `<a2ui-surface>`, harden lazy `surface.instances` lifecycle and render error deduplication, reduce per-node render/diff allocations, fix `resolveDeep()` depth and DAG sibling handling, and make `scripts/benchmark-wechat-perf.js` isolate timings and report measured metrics.
+- 420f501: Align with latest A2UI v1.0 protocol & conformance updates, add custom Foundation catalog (`a2ui-foundation-node`) and dispatcher example, fix deep-layer `styleIsolation` and narrow-screen flex overflow, modernize DevTools E2E tooling (`miniprogram-automator@0.13.0`, `miniprogram-simulate@1.7.0`), and enforce TypeScript (`miniprogram-api-typings`) typecheck in CI.
+
 ## 1.0.1
 
 ### Patch Changes
