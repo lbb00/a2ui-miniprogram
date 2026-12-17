@@ -1331,6 +1331,56 @@ async function run() {
     }
   });
 
+  await check('39. Escaped and unclosed interpolation markers are treated as literal text in boundary checks', () => {
+    const engine = new A2UIEngine({ strictCatalog: true });
+    engine.addCatalog('cat_esc', {
+      protocolVersion: '1.0',
+      functions: [{ name: 'rpcArgs', allowedCallers: ['agent'] }],
+    });
+    engine.registerRendererFunction('rpcArgs', (a) => a);
+    engine.process({ version: '1.0', createSurface: { surfaceId: 's_esc', catalogId: 'cat_esc' } });
+
+    const okResp = engine.callRendererFunction({
+      surfaceId: 's_esc',
+      functionCallId: 'fc_esc_ok',
+      callFunction: {
+        '@call': 'rpcArgs',
+        args: {
+          escaped: '\\${setValue(path: "/x", value: 1)}',
+          unclosed: '${setValue(path: "/x"',
+        },
+      },
+    });
+    assert.strictEqual(okResp.rendererFunctionResponse.error, undefined, `Unexpected error: ${JSON.stringify(okResp.rendererFunctionResponse.error)}`);
+    assert.deepStrictEqual(okResp.rendererFunctionResponse.value, {
+      escaped: '${setValue(path: "/x", value: 1)}',
+      unclosed: '${setValue(path: "/x"',
+    });
+
+    const blocked = engine.callRendererFunction({
+      surfaceId: 's_esc',
+      functionCallId: 'fc_esc_bad',
+      callFunction: {
+        '@call': 'rpcArgs',
+        args: {
+          realCall: '${setValue(path: "/x", value: 1)}',
+        },
+      },
+    });
+    assert.strictEqual(blocked.rendererFunctionResponse.error.code, ErrorCodes.INVALID_FUNCTION_CALL);
+  });
+
+  await check('40. Foundation round handles exponential-threshold numbers and decimal edge cases without NaN', () => {
+    const engine = new A2UIEngine();
+    registerFoundationCatalog(engine);
+    const roundFn = engine.catalogs.get(FOUNDATION_CATALOG_ID).functionHandlers.get('round');
+    assert.strictEqual(roundFn({ value: 10, decimals: 20 }), 10);
+    assert.strictEqual(roundFn({ value: 100000000000, decimals: 10 }), 100000000000);
+    assert.strictEqual(roundFn({ value: 1e-7, decimals: 7 }), 1e-7);
+    assert.strictEqual(roundFn({ value: 1.005, decimals: 2 }), 1.01);
+    assert.strictEqual(roundFn({ value: 1e300, decimals: 10 }), 1e300);
+  });
+
   console.log(`\nSummary: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

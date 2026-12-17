@@ -325,10 +325,22 @@ function createFoundationFunctionHandlers(options = {}) {
       if (decimals === 0) {
         return Math.round(num);
       }
-      const shifted = Number(`${num}e${decimals}`);
+      const shiftDecimalExponent = (val, exp) => {
+        if (!Number.isFinite(val) || val === 0 || exp === 0) return val;
+        const match = String(val).match(/^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/);
+        if (!match) return val * Math.pow(10, exp);
+        const sign = match[1];
+        const intPart = match[2];
+        const fracPart = match[3] || '';
+        const baseExp = match[4] ? Number(match[4]) : 0;
+        return Number(`${sign}${intPart}${fracPart ? `.${fracPart}` : ''}e${baseExp + exp}`);
+      };
+      const shifted = shiftDecimalExponent(num, decimals);
       if (Number.isFinite(shifted)) {
-        return Number(`${Math.round(shifted)}e-${decimals}`);
+        const unshifted = shiftDecimalExponent(Math.round(shifted), -decimals);
+        if (Number.isFinite(unshifted)) return unshifted;
       }
+      if (Math.abs(num) >= 1e21) return num;
       const factor = Math.pow(10, decimals);
       return Math.round(num * factor) / factor;
     },

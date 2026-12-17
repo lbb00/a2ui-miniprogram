@@ -9,8 +9,7 @@ const {
   A2UI_MIME_TYPE,
   DEFAULT_CATALOG_ID,
   BUILTIN_BASIC_CATALOG,
-  findCloseBrace,
-  extractExprFunctionNames,
+  extractTemplateFunctionNames,
   isPathBinding,
   resolveValue,
   resolveDeep,
@@ -176,17 +175,7 @@ function parseDateTimeParts(rawStr) {
 function collectCalledFunctions(val, out = new Set(), seen = new WeakSet()) {
   if (val == null) return out;
   if (typeof val === 'string') {
-    if (val.includes('${')) {
-      let idx = 0;
-      while ((idx = val.indexOf('${', idx)) !== -1) {
-        const innerStart = idx + 2;
-        const closeIdx = findCloseBrace(val, innerStart);
-        const expr = closeIdx >= 0 ? val.slice(innerStart, closeIdx) : val.slice(innerStart);
-        extractExprFunctionNames(expr, out);
-        idx = closeIdx >= 0 ? closeIdx + 1 : val.length;
-      }
-    }
-    return out;
+    return extractTemplateFunctionNames(val, out);
   }
   if (typeof val !== 'object') return out;
   if (seen.has(val)) return out;

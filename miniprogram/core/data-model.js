@@ -567,34 +567,63 @@ function evalExpression(expr, dataModel, scope, extraCtx = null) {
 }
 
 /**
+ * Single-pass template tokenizer handling escaped \${ and nested ${...} expressions uniformly.
+ */
+function scanTemplateInterpolation(str, onText, onExpr) {
+  let textStart = 0;
+  for (let i = 0; i < str.length; ) {
+    if (str[i] === '\\' && str.startsWith('${', i + 1)) {
+      if (onText) {
+        if (i > textStart) onText(str.slice(textStart, i));
+        onText('${');
+      }
+      i += 3;
+      textStart = i;
+      continue;
+    }
+    if (str.startsWith('${', i)) {
+      const closeIdx = findCloseBrace(str, i + 2);
+      if (closeIdx < 0) {
+        if (onText) onText(str.slice(textStart));
+        return;
+      }
+      if (onText && i > textStart) onText(str.slice(textStart, i));
+      if (onExpr) onExpr(str.slice(i + 2, closeIdx));
+      i = closeIdx + 1;
+      textStart = i;
+      continue;
+    }
+    i++;
+  }
+  if (onText && textStart < str.length) {
+    onText(str.slice(textStart));
+  }
+}
+
+/**
+ * Extracts function names referenced inside interpolation expressions using the same tokenizer as interpolate().
+ */
+function extractTemplateFunctionNames(str, out = new Set()) {
+  if (typeof str !== 'string' || !str.includes('${')) return out;
+  scanTemplateInterpolation(str, null, (rawExpr) => {
+    extractExprFunctionNames(rawExpr, out);
+  });
+  return out;
+}
+
+/**
  * Single-pass safe template interpolation (prevents secondary injection, supports \${ escaping)
  */
 function interpolate(str, dataModel, scope, extraCtx = null) {
   let out = '';
-  for (let i = 0; i < str.length; ) {
-    // 1. Supports escaping: \${ -> ${
-    if (str[i] === '\\' && str.startsWith('${', i + 1)) {
-      out += '${';
-      i += 3;
-      continue;
-    }
-
-    // 2. Match ${...}
-    if (str.startsWith('${', i)) {
-      const closeIdx = findCloseBrace(str, i + 2);
-      if (closeIdx < 0) {
-        out += str.slice(i);
-        break;
-      }
-      const expr = str.slice(i + 2, closeIdx).trim();
-      const val = evalExpression(expr, dataModel, scope, extraCtx);
+  scanTemplateInterpolation(
+    str,
+    (lit) => { out += lit; },
+    (rawExpr) => {
+      const val = evalExpression(rawExpr.trim(), dataModel, scope, extraCtx);
       out += stringifyValue(val);
-      i = closeIdx + 1;
-      continue;
     }
-
-    out += str[i++];
-  }
+  );
   return out;
 }
 
@@ -1403,6 +1432,7 @@ module.exports = {
   BUILTIN_BASIC_CATALOG,
   findCloseBrace,
   extractExprFunctionNames,
+  extractTemplateFunctionNames,
   isSafeRegex,
   executePluralize,
   openUrl,
