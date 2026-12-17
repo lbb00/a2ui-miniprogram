@@ -365,6 +365,11 @@ export class A2UIEngine {
   subscribe(listener: (surfaceId: string, tree: RenderNode | null) => void): () => void;
 
   /**
+   * Subscribe to lightweight surface invalidation events without forcing eager render tree builds
+   */
+  subscribeInvalidation(listener: (surfaceId: string, meta?: { deleted: boolean }) => void): () => void;
+
+  /**
    * Subscribe to outbound messages (actions, RPC responses, errors)
    */
   onOutboundMessage(listener: (msg: OutboundMessage) => void): () => void;

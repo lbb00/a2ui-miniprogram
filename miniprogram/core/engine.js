@@ -121,6 +121,72 @@ const DYNAMIC_STRING_PROPS = new Set([
   'header',
 ]);
 
+const RESOLVABLE_PROPS = [
+  'text',
+  'url',
+  'label',
+  'name',
+  'title',
+  'subtitle',
+  'artist',
+  'poster',
+  'posterUrl',
+  'address',
+  'description',
+  'placeholder',
+  'header',
+  'direction',
+];
+const OWN_WIDTH_COMPONENTS = new Set(['Icon', 'Button', 'CheckBox']);
+const OWN_WIDTH_IMAGE_VARIANTS = new Set(['icon', 'avatar']);
+const FALLBACK_VALUE_PATH_PROPS = ['selectedValues', 'inputText', 'open'];
+const DISTRIBUTED_JUSTIFY_SET = new Set(['spaceBetween', 'center', 'end', 'spaceAround', 'spaceEvenly']);
+const ENGINE_RESERVED_PROPS = new Set([
+  'id', 'component', 'variant', 'align', 'justify', 'fit', 'weight',
+  'children', 'child', 'tabs', 'trigger', 'content', 'action', 'checks', '@checks',
+  'disabled',
+]);
+
+function extractBoundPointer(rawPropVal, scope) {
+  if (!isPathBinding(rawPropVal)) return null;
+  const rawPath = rawPropVal['@path'] !== undefined ? rawPropVal['@path'] : rawPropVal.path;
+  if (typeof rawPath !== 'string') return null;
+  if (rawPath === '' && !(scope && Array.isArray(scope.base) && scope.base.length > 0)) {
+    return null;
+  }
+  const segs = resolveSegs(rawPath, scope);
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    if (s === '__proto__' || s === 'prototype' || s === 'constructor') {
+      return null;
+    }
+  }
+  return toPointer(segs);
+}
+
+function parseFiniteNum(raw, fallback, dataModel, scope, evalCtx) {
+  const val = resolveValue(raw, dataModel, scope, evalCtx);
+  if (val === '' || val === null || val === undefined || typeof val === 'boolean') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function resolveActionItemList(rawList, dataModel, scope, evalCtx) {
+  return rawList.map((entry) => {
+    if (!entry || typeof entry !== 'object') {
+      return resolveValue(entry, dataModel, scope, evalCtx);
+    }
+    const copy = {};
+    for (const k of Object.keys(entry)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      copy[k] = k === 'action'
+        ? entry.action
+        : resolveDeep(entry[k], dataModel, scope, 0, undefined, evalCtx);
+    }
+    return copy;
+  });
+}
+
 /**
  * Parses date/time string (ISO, space-separated datetime, HH:mm, or YYYY-MM-DD) into local picker parts
  */
@@ -348,6 +414,7 @@ class A2UIEngine {
   constructor(options = {}) {
     this.surfaces = new Map();
     this.listeners = new Set();
+    this.invalidationListeners = new Set();
     this.outboundListeners = new Set();
     this.errorListeners = new Set();
     this.rendererFunctions = new Map();
@@ -1454,20 +1521,41 @@ class A2UIEngine {
     return () => this.listeners.delete(listener);
   }
 
+  /**
+   * Register lightweight surface invalidation listener (notified without forcing eager render-tree builds)
+   */
+  subscribeInvalidation(listener) {
+    this.invalidationListeners.add(listener);
+    return () => this.invalidationListeners.delete(listener);
+  }
+
   notify(surfaceId) {
-    let tree = null;
-    try {
-      tree = this.getRenderTree(surfaceId);
-    } catch (err) {
-      console.error(`[A2UI] Failed to build render tree for surface '${surfaceId}':`, err);
-      this.emitError(surfaceId, ErrorCodes.EXECUTION_ERROR, '/', err.message || String(err));
+    if (this.listeners.size > 0) {
+      let tree = null;
+      try {
+        tree = this.getRenderTree(surfaceId);
+      } catch (err) {
+        console.error(`[A2UI] Failed to build render tree for surface '${surfaceId}':`, err);
+        this.emitError(surfaceId, ErrorCodes.EXECUTION_ERROR, '/', err.message || String(err));
+      }
+
+      for (const listener of this.listeners) {
+        try {
+          listener(surfaceId, tree);
+        } catch (e) {
+          console.error('Listener notify error:', e);
+        }
+      }
     }
 
-    for (const listener of this.listeners) {
-      try {
-        listener(surfaceId, tree);
-      } catch (e) {
-        console.error('Listener notify error:', e);
+    if (this.invalidationListeners.size > 0) {
+      const deleted = !this.surfaces.has(surfaceId);
+      for (const listener of this.invalidationListeners) {
+        try {
+          listener(surfaceId, { deleted });
+        } catch (e) {
+          console.error('Invalidation listener error:', e);
+        }
       }
     }
   }
@@ -1689,6 +1777,7 @@ class A2UIEngine {
         if (Array.isArray(components)) {
           this._ingestComponents(surface, components);
         }
+        surface.instancesDirty = true;
         return surfaceId;
       }
 
@@ -1704,6 +1793,7 @@ class A2UIEngine {
         if (Array.isArray(components)) {
           this._ingestComponents(surface, components);
         }
+        surface.instancesDirty = true;
         return surfaceId;
       }
 
@@ -1728,12 +1818,14 @@ class A2UIEngine {
           } else {
             console.warn(`[A2UI] Ignored primitive root update on surface '${surfaceId}' to prevent dataModel wipeout.`);
           }
+          surface.instancesDirty = true;
           return surfaceId;
         }
 
         const segs = parsePointer(path);
         try {
           surface.dataModel = setIn(surface.dataModel, segs, modelPayload);
+          surface.instancesDirty = true;
         } catch (err) {
           console.error(`[A2UI] updateDataModel error on path '${path}':`, err);
           this.emitError(surfaceId, ErrorCodes.EXECUTION_ERROR, path, err.message || String(err));
@@ -1776,11 +1868,13 @@ class A2UIEngine {
 
     // Clear instance registry and rebuild
     surface.instances = new Map();
+    surface.instancesDirty = false;
     const dataModel = surface.dataModel;
     const treeCheckState = { visiting: new Set(), cache: new Map(), depth: 0 };
+    const ancestors = new Set();
     let nodeCount = 0;
 
-    const buildNode = (componentId, depth = 0, scope = null, instanceSuffix = '', ancestors = new Set()) => {
+    const buildNode = (componentId, depth = 0, scope = null, instanceSuffix = '') => {
       if (!componentId) return null;
 
       // Total node limit to prevent DAG explosion (CR-N3)
@@ -1808,560 +1902,522 @@ class A2UIEngine {
       });
 
       nodeCount++;
-      const nextAncestors = new Set(ancestors).add(ancestorKey);
-      const instanceId = instanceSuffix ? `${comp.id}_${instanceSuffix}` : comp.id;
+      ancestors.add(ancestorKey);
+      try {
+        const instanceId = instanceSuffix ? `${comp.id}_${instanceSuffix}` : comp.id;
 
-      // Register instance to support accurate Action reporting and two-way addressing (CR-C1)
-      surface.instances.set(instanceId, { comp, scope });
+        // Register instance to support accurate Action reporting and two-way addressing (CR-C1)
+        surface.instances.set(instanceId, { comp, scope });
 
-      const node = {
-        id: instanceId,
-        uiKey: encodeUiKey(instanceId),
-        sourceId: comp.id,
-        component: comp.component,
-        variant: comp.variant || 'default',
-        align: comp.align || 'start',
-        justify: comp.justify || 'start',
-        fit: comp.fit || 'contain',
-        depth,
-        children: [],
-      };
-
-      // Extract flex layout properties: weight mapped to flex-grow, unassigned defaults to flex: 0 0 auto
-      node.ownWidth = ['Icon', 'Button', 'CheckBox'].includes(comp.component) ||
-        (comp.component === 'Image' && ['icon', 'avatar'].includes(comp.variant));
-
-      if (comp.weight !== undefined && !isNaN(Number(comp.weight))) {
-        let w = Number(comp.weight);
-        if (w < 0) w = 0;
-        if (w > 10000) w = 10000;
-        node.weight = w;
-        node.flexStyle = `flex: ${node.weight} 1 0%; min-width: 0;`;
-      } else {
-        node.weight = undefined;
-        node.flexStyle = 'flex: 0 0 auto;';
-      }
-
-      // Dynamically resolve text and common properties with scope
-      const resolvableProps = [
-        'text',
-        'url',
-        'label',
-        'name',
-        'title',
-        'subtitle',
-        'artist',
-        'poster',
-        'posterUrl',
-        'address',
-        'description',
-        'placeholder',
-        'header',
-        'direction',
-      ];
-      for (const p of resolvableProps) {
-        if (comp[p] !== undefined) {
-          const resolved = resolveValue(comp[p], dataModel, scope, evalCtx);
-          node[p] = DYNAMIC_STRING_PROPS.has(p) ? coerceDynamicString(resolved) : resolved;
-        }
-      }
-
-      // A2UI 1.0 component envelope properties with deep binding resolution
-      if (comp['@catalogId'] !== undefined || comp.catalogId !== undefined) {
-        const catVal = comp['@catalogId'] !== undefined ? comp['@catalogId'] : comp.catalogId;
-        node.catalogId = coerceDynamicString(resolveValue(catVal, dataModel, scope, evalCtx));
-      }
-      if (comp['@accessibility'] !== undefined || comp.accessibility !== undefined) {
-        const a11yVal = comp['@accessibility'] !== undefined ? comp['@accessibility'] : comp.accessibility;
-        const resolvedA11y = resolveDeep(a11yVal, dataModel, scope, 0, new WeakSet(), evalCtx);
-        if (resolvedA11y && typeof resolvedA11y === 'object') {
-          const clonedA11y = Object.assign({}, resolvedA11y);
-          if (clonedA11y.label !== undefined) {
-            clonedA11y.label = coerceDynamicString(clonedA11y.label);
-          }
-          if (clonedA11y.description !== undefined) {
-            clonedA11y.description = coerceDynamicString(clonedA11y.description);
-          }
-          node.accessibility = clonedA11y;
-        } else {
-          node.accessibility = resolvedA11y;
-        }
-      }
-      if (comp['@metadata'] !== undefined || comp.metadata !== undefined) {
-        const metaVal = comp['@metadata'] !== undefined ? comp['@metadata'] : comp.metadata;
-        node.metadata = resolveDeep(metaVal, dataModel, scope, 0, new WeakSet(), evalCtx);
-      }
-      if (comp.visible !== undefined) {
-        node.visible = toBool(resolveValue(comp.visible, dataModel, scope, evalCtx));
-      }
-
-      const extractBoundPointer = (rawPropVal) => {
-        if (!isPathBinding(rawPropVal)) return null;
-        const rawPath = rawPropVal['@path'] !== undefined ? rawPropVal['@path'] : rawPropVal.path;
-        if (typeof rawPath !== 'string') return null;
-        if (rawPath === '' && !(scope && Array.isArray(scope.base) && scope.base.length > 0)) {
-          return null;
-        }
-        const segs = resolveSegs(rawPath, scope);
-        if (segs.some((s) => s === '__proto__' || s === 'prototype' || s === 'constructor')) {
-          return null;
-        }
-        return toPointer(segs);
-      };
-      const boundPaths = Object.create(null);
-
-      const resolveActionItemList = (rawList) => rawList.map((entry) => {
-        if (!entry || typeof entry !== 'object') {
-          return resolveValue(entry, dataModel, scope, evalCtx);
-        }
-        const copy = {};
-        for (const k of Object.keys(entry)) {
-          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-          copy[k] = k === 'action'
-            ? entry.action
-            : resolveDeep(entry[k], dataModel, scope, 0, new WeakSet(), evalCtx);
-        }
-        return copy;
-      });
-
-      // Detect and flag custom extension components (micro-level generics mechanism)
-      const isCustomComponent = this.customComponents.has(comp.component) || !KNOWN_COMPONENTS.has(comp.component);
-      if (isCustomComponent && comp.component !== 'Surface' && comp.component !== 'View') {
-        node.isCustom = true;
-        node.props = Object.create(null);
-
-        // Reserved engine keywords to prevent polluting structure
-        const ENGINE_RESERVED = new Set([
-          'id', 'component', 'variant', 'align', 'justify', 'fit', 'weight',
-          'children', 'child', 'tabs', 'trigger', 'content', 'action', 'checks', '@checks',
-          'disabled'
-        ]);
-
-        for (const [propKey, propVal] of Object.entries(comp)) {
-          if (propKey === '__proto__' || propKey === 'constructor' || propKey === 'prototype') {
-            continue;
-          }
-          if (!ENGINE_RESERVED.has(propKey)) {
-            const propPointer = extractBoundPointer(propVal);
-            if (propPointer) {
-              boundPaths[propKey] = propPointer;
-            }
-            const resolvedVal = (propKey === 'actions' || propKey === 'options') && Array.isArray(propVal)
-              ? resolveActionItemList(propVal)
-              : resolveDeep(propVal, dataModel, scope, 0, new WeakSet(), evalCtx);
-            node.props[propKey] = resolvedVal;
-            // Flatten to top of node to simplify WXML template data binding
-            if (node[propKey] === undefined) {
-              node[propKey] = resolvedVal;
-            }
-          }
-        }
-      }
-
-      // Lightweight Markdown heading parsing (Flutter alignment: fallback when no variant is specified)
-      if (node.component === 'Text' && typeof node.text === 'string') {
-        if (!node.variant || node.variant === 'default') {
-          if (!node.text.includes('\n')) {
-            if (node.text.startsWith('# ')) {
-              node.variant = 'h1';
-              node.text = node.text.replace(/^#\s+/, '');
-            } else if (node.text.startsWith('## ')) {
-              node.variant = 'h2';
-              node.text = node.text.replace(/^##\s+/, '');
-            } else if (node.text.startsWith('### ')) {
-              node.variant = 'h3';
-              node.text = node.text.replace(/^###\s+/, '');
-            } else if (node.text.startsWith('#### ')) {
-              node.variant = 'h4';
-              node.text = node.text.replace(/^####\s+/, '');
-            } else if (node.text.startsWith('##### ')) {
-              node.variant = 'h5';
-              node.text = node.text.replace(/^#####\s+/, '');
-            }
-          }
-        }
-
-        // Rich-text Markdown detection and rendering (CR spec)
-        if (hasMarkdown(node.text)) {
-          node.richHtml = parseMarkdown(node.text);
-        }
-      }
-
-      // Button variant normalization: supports 'default', 'primary', 'borderless', 'outlined'
-      if (node.component === 'Button') {
-        if (!comp.variant) {
-          node.variant = node.variant || 'default';
-        }
-      }
-
-      // Video posterUrl <-> poster normalization (v1.0 posterUrl or legacy poster)
-      if (node.component === 'Video') {
-        const rawPoster = comp.posterUrl !== undefined ? comp.posterUrl : comp.poster;
-        if (rawPoster !== undefined) {
-          const resolvedPoster = coerceDynamicString(resolveValue(rawPoster, dataModel, scope, evalCtx));
-          node.posterUrl = resolvedPoster;
-          node.poster = resolvedPoster;
-        }
-      }
-
-      // Divider axis normalization ('horizontal' | 'vertical', default 'horizontal')
-      if (node.component === 'Divider') {
-        const rawAxis = comp.axis !== undefined
-          ? coerceDynamicString(resolveValue(comp.axis, dataModel, scope, evalCtx))
-          : 'horizontal';
-        node.axis = rawAxis === 'vertical' ? 'vertical' : 'horizontal';
-      }
-
-      // Icon glyph symbol & svgPath mapping (aligned with Basic Catalog 58+ standard icons)
-      if (node.component === 'Icon') {
-        if (node.name && typeof node.name === 'object' && node.name.svgPath !== undefined) {
-          const resolvedSvgPath = coerceDynamicString(resolveValue(node.name.svgPath, dataModel, scope, evalCtx));
-          const safeSvgPath = typeof resolvedSvgPath === 'string'
-            ? resolvedSvgPath.replace(/[^0-9a-zA-Z\s.,+-]/g, '').trim()
-            : '';
-          node.svgPath = safeSvgPath;
-          const svgXml = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="${safeSvgPath}"/></svg>`;
-          node.svgDataUri = `data:image/svg+xml;utf8,${encodeURIComponent(svgXml)}`;
-          node.iconGlyph = '';
-        } else {
-          if (node.name !== undefined) {
-            node.name = coerceDynamicString(node.name);
-          }
-          const iconName = String(node.name || '');
-          node.iconGlyph = ICON_MAP[iconName] || ICON_MAP_LOWER[iconName.toLowerCase()] || '✦';
-        }
-      } else if (node.name !== undefined) {
-        node.name = coerceDynamicString(node.name);
-      }
-
-      // value and valuePath resolution (calculates absolute JSON Pointer for two-way binding)
-      if (comp.value !== undefined) {
-        node.value = resolveValue(comp.value, dataModel, scope, evalCtx);
-        const valPointer = extractBoundPointer(comp.value);
-        if (valPointer) {
-          boundPaths.value = valPointer;
-          node.valuePath = valPointer;
-        }
-      }
-      if (typeof comp.valuePath === 'string' && comp.valuePath.length > 0) {
-        const segs = resolveSegs(comp.valuePath, scope);
-        if (!segs.some((s) => s === '__proto__' || s === 'prototype' || s === 'constructor')) {
-          node.valuePath = toPointer(segs);
-        }
-      }
-
-      // CheckBox specific (spec supports boolean state in value or checked)
-      if (comp.checked !== undefined) {
-        node.checked = toBool(resolveValue(comp.checked, dataModel, scope, evalCtx));
-        const chkPointer = extractBoundPointer(comp.checked);
-        if (chkPointer) {
-          boundPaths.checked = chkPointer;
-          if (!node.valuePath) {
-            node.valuePath = chkPointer;
-          }
-        }
-      } else if (comp.component === 'CheckBox' && node.value !== undefined) {
-        node.checked = toBool(node.value);
-      }
-
-      if (!node.valuePath) {
-        const fallbackProp = ['selectedValues', 'inputText', 'open'].find((p) => boundPaths[p]);
-        if (fallbackProp) {
-          node.valuePath = boundPaths[fallbackProp];
-        }
-      }
-      if (Object.keys(boundPaths).length > 0) {
-        node.boundPaths = boundPaths;
-      }
-
-      // Slider specific (spec is steps, fallback to step; avoid coercing DateTimeInput string min/max or losing 0)
-      if (comp.component !== 'DateTimeInput') {
-        const parseFiniteNum = (raw, fallback) => {
-          const val = resolveValue(raw, dataModel, scope, evalCtx);
-          if (val === '' || val === null || val === undefined || typeof val === 'boolean') return fallback;
-          const n = Number(val);
-          return Number.isFinite(n) ? n : fallback;
+        const node = {
+          id: instanceId,
+          uiKey: encodeUiKey(instanceId),
+          sourceId: comp.id,
+          component: comp.component,
+          variant: comp.variant || 'default',
+          align: comp.align || 'start',
+          justify: comp.justify || 'start',
+          fit: comp.fit || 'contain',
+          depth,
+          children: [],
         };
-        if (comp.min !== undefined) node.min = parseFiniteNum(comp.min, 0);
-        if (comp.max !== undefined) node.max = parseFiniteNum(comp.max, 100);
-        const stepVal = comp.steps !== undefined ? comp.steps : comp.step;
-        if (stepVal !== undefined) node.step = parseFiniteNum(stepVal, 1);
-      }
 
-      // ChoicePicker / Select / Chips options (avoid re-evaluating .action in custom options)
-      if (comp.options !== undefined && !(node.isCustom && node.options !== undefined)) {
-        node.options = Array.isArray(comp.options)
-          ? resolveActionItemList(comp.options)
-          : resolveDeep(comp.options, dataModel, scope, 0, new WeakSet(), evalCtx);
-      }
-      if (comp.component === 'ChoicePicker') {
-        node.filterable = toBool(resolveValue(comp.filterable, dataModel, scope, evalCtx));
-      }
-      if (comp.component === 'ChoicePicker' && Array.isArray(node.options)) {
-        // Official v1.0 spec: variant = "multipleSelection" | "mutuallyExclusive"
-        // Backward compatibility: comp.mutuallyExclusive (boolean)
-        const isMulti = comp.variant === 'multipleSelection' || comp.mutuallyExclusive === false;
-        node.mutuallyExclusive = !isMulti;
-        node.variant = isMulti ? 'multipleSelection' : 'mutuallyExclusive';
-        // Official v1.0: displayStyle = "checkbox" | "chips" | "picker"
-        node.displayStyle = comp.displayStyle || (isMulti ? 'checkbox' : 'picker');
+        // Extract flex layout properties: weight mapped to flex-grow, unassigned defaults to flex: 0 0 auto
+        node.ownWidth = OWN_WIDTH_COMPONENTS.has(comp.component) ||
+          (comp.component === 'Image' && OWN_WIDTH_IMAGE_VARIANTS.has(comp.variant));
 
-        // Normalize options to uniform { label, value } format (supports string/number/object items)
-        const rawVal = node.value;
-        const currentVals = Array.isArray(rawVal)
-          ? rawVal.map(String)
-          : (rawVal !== undefined && rawVal !== null && rawVal !== '' ? [String(rawVal)] : []);
-        node.selectedValues = currentVals;
+        if (comp.weight !== undefined && !isNaN(Number(comp.weight))) {
+          let w = Number(comp.weight);
+          if (w < 0) w = 0;
+          if (w > 10000) w = 10000;
+          node.weight = w;
+          node.flexStyle = `flex: ${node.weight} 1 0%; min-width: 0;`;
+        } else {
+          node.weight = undefined;
+          node.flexStyle = 'flex: 0 0 auto;';
+        }
 
-        node.options = node.options.map((opt) => {
-          let label = '';
-          let value = '';
-          let hasExplicitValue = false;
-          if (typeof opt === 'object' && opt !== null) {
-            label = opt.label !== undefined ? String(opt.label) : (opt.value !== undefined ? String(opt.value) : '');
-            if (opt.value !== undefined) {
-              value = opt.value;
-              hasExplicitValue = true;
-            } else {
-              value = opt.label;
+        // Dynamically resolve text and common properties with scope
+        for (let i = 0; i < RESOLVABLE_PROPS.length; i++) {
+          const p = RESOLVABLE_PROPS[i];
+          if (comp[p] !== undefined) {
+            const resolved = resolveValue(comp[p], dataModel, scope, evalCtx);
+            node[p] = DYNAMIC_STRING_PROPS.has(p) ? coerceDynamicString(resolved) : resolved;
+          }
+        }
+
+        // A2UI 1.0 component envelope properties with deep binding resolution
+        if (comp['@catalogId'] !== undefined || comp.catalogId !== undefined) {
+          const catVal = comp['@catalogId'] !== undefined ? comp['@catalogId'] : comp.catalogId;
+          node.catalogId = coerceDynamicString(resolveValue(catVal, dataModel, scope, evalCtx));
+        }
+        if (comp['@accessibility'] !== undefined || comp.accessibility !== undefined) {
+          const a11yVal = comp['@accessibility'] !== undefined ? comp['@accessibility'] : comp.accessibility;
+          const resolvedA11y = resolveDeep(a11yVal, dataModel, scope, 0, undefined, evalCtx);
+          if (resolvedA11y && typeof resolvedA11y === 'object') {
+            const clonedA11y = Object.assign({}, resolvedA11y);
+            if (clonedA11y.label !== undefined) {
+              clonedA11y.label = coerceDynamicString(clonedA11y.label);
             }
+            if (clonedA11y.description !== undefined) {
+              clonedA11y.description = coerceDynamicString(clonedA11y.description);
+            }
+            node.accessibility = clonedA11y;
           } else {
-            label = String(opt);
-            value = opt;
+            node.accessibility = resolvedA11y;
           }
-          const selected = currentVals.includes(String(value)) || (!hasExplicitValue && currentVals.includes(label));
-          return { label, value, selected };
-        });
+        }
+        if (comp['@metadata'] !== undefined || comp.metadata !== undefined) {
+          const metaVal = comp['@metadata'] !== undefined ? comp['@metadata'] : comp.metadata;
+          node.metadata = resolveDeep(metaVal, dataModel, scope, 0, undefined, evalCtx);
+        }
+        if (comp.visible !== undefined) {
+          node.visible = toBool(resolveValue(comp.visible, dataModel, scope, evalCtx));
+        }
 
-        const targetVal = currentVals[0];
-        let foundIdx = -1;
-        if (targetVal !== undefined && targetVal !== null) {
-          foundIdx = node.options.findIndex(
-            (opt) => String(opt.value) === String(targetVal)
-          );
-          if (foundIdx < 0) {
+        let boundPaths = null;
+
+        // Detect and flag custom extension components (micro-level generics mechanism)
+        const isCustomComponent = this.customComponents.has(comp.component) || !KNOWN_COMPONENTS.has(comp.component);
+        if (isCustomComponent && comp.component !== 'Surface' && comp.component !== 'View') {
+          node.isCustom = true;
+          node.props = Object.create(null);
+
+          for (const [propKey, propVal] of Object.entries(comp)) {
+            if (propKey === '__proto__' || propKey === 'constructor' || propKey === 'prototype') {
+              continue;
+            }
+            if (!ENGINE_RESERVED_PROPS.has(propKey)) {
+              const propPointer = extractBoundPointer(propVal, scope);
+              if (propPointer) {
+                if (!boundPaths) boundPaths = Object.create(null);
+                boundPaths[propKey] = propPointer;
+              }
+              const resolvedVal = (propKey === 'actions' || propKey === 'options') && Array.isArray(propVal)
+                ? resolveActionItemList(propVal, dataModel, scope, evalCtx)
+                : resolveDeep(propVal, dataModel, scope, 0, undefined, evalCtx);
+              node.props[propKey] = resolvedVal;
+              // Flatten to top of node to simplify WXML template data binding
+              if (node[propKey] === undefined) {
+                node[propKey] = resolvedVal;
+              }
+            }
+          }
+        }
+
+        // Lightweight Markdown heading parsing (Flutter alignment: fallback when no variant is specified)
+        if (node.component === 'Text' && typeof node.text === 'string') {
+          if (!node.variant || node.variant === 'default') {
+            if (!node.text.includes('\n')) {
+              if (node.text.startsWith('# ')) {
+                node.variant = 'h1';
+                node.text = node.text.replace(/^#\s+/, '');
+              } else if (node.text.startsWith('## ')) {
+                node.variant = 'h2';
+                node.text = node.text.replace(/^##\s+/, '');
+              } else if (node.text.startsWith('### ')) {
+                node.variant = 'h3';
+                node.text = node.text.replace(/^###\s+/, '');
+              } else if (node.text.startsWith('#### ')) {
+                node.variant = 'h4';
+                node.text = node.text.replace(/^####\s+/, '');
+              } else if (node.text.startsWith('##### ')) {
+                node.variant = 'h5';
+                node.text = node.text.replace(/^#####\s+/, '');
+              }
+            }
+          }
+
+          // Rich-text Markdown detection and rendering (CR spec)
+          if (hasMarkdown(node.text)) {
+            node.richHtml = parseMarkdown(node.text);
+          }
+        }
+
+        // Button variant normalization: supports 'default', 'primary', 'borderless', 'outlined'
+        if (node.component === 'Button') {
+          if (!comp.variant) {
+            node.variant = node.variant || 'default';
+          }
+        }
+
+        // Video posterUrl <-> poster normalization (v1.0 posterUrl or legacy poster)
+        if (node.component === 'Video') {
+          const rawPoster = comp.posterUrl !== undefined ? comp.posterUrl : comp.poster;
+          if (rawPoster !== undefined) {
+            const resolvedPoster = coerceDynamicString(resolveValue(rawPoster, dataModel, scope, evalCtx));
+            node.posterUrl = resolvedPoster;
+            node.poster = resolvedPoster;
+          }
+        }
+
+        // Divider axis normalization ('horizontal' | 'vertical', default 'horizontal')
+        if (node.component === 'Divider') {
+          const rawAxis = comp.axis !== undefined
+            ? coerceDynamicString(resolveValue(comp.axis, dataModel, scope, evalCtx))
+            : 'horizontal';
+          node.axis = rawAxis === 'vertical' ? 'vertical' : 'horizontal';
+        }
+
+        // Icon glyph symbol & svgPath mapping (aligned with Basic Catalog 58+ standard icons)
+        if (node.component === 'Icon') {
+          if (node.name && typeof node.name === 'object' && node.name.svgPath !== undefined) {
+            const resolvedSvgPath = coerceDynamicString(resolveValue(node.name.svgPath, dataModel, scope, evalCtx));
+            const safeSvgPath = typeof resolvedSvgPath === 'string'
+              ? resolvedSvgPath.replace(/[^0-9a-zA-Z\s.,+-]/g, '').trim()
+              : '';
+            node.svgPath = safeSvgPath;
+            const svgXml = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="${safeSvgPath}"/></svg>`;
+            node.svgDataUri = `data:image/svg+xml;utf8,${encodeURIComponent(svgXml)}`;
+            node.iconGlyph = '';
+          } else {
+            if (node.name !== undefined) {
+              node.name = coerceDynamicString(node.name);
+            }
+            const iconName = String(node.name || '');
+            node.iconGlyph = ICON_MAP[iconName] || ICON_MAP_LOWER[iconName.toLowerCase()] || '✦';
+          }
+        } else if (node.name !== undefined) {
+          node.name = coerceDynamicString(node.name);
+        }
+
+        // value and valuePath resolution (calculates absolute JSON Pointer for two-way binding)
+        if (comp.value !== undefined) {
+          node.value = resolveValue(comp.value, dataModel, scope, evalCtx);
+          const valPointer = extractBoundPointer(comp.value, scope);
+          if (valPointer) {
+            if (!boundPaths) boundPaths = Object.create(null);
+            boundPaths.value = valPointer;
+            node.valuePath = valPointer;
+          }
+        }
+        if (typeof comp.valuePath === 'string' && comp.valuePath.length > 0) {
+          const segs = resolveSegs(comp.valuePath, scope);
+          if (!segs.some((s) => s === '__proto__' || s === 'prototype' || s === 'constructor')) {
+            node.valuePath = toPointer(segs);
+          }
+        }
+
+        // CheckBox specific (spec supports boolean state in value or checked)
+        if (comp.checked !== undefined) {
+          node.checked = toBool(resolveValue(comp.checked, dataModel, scope, evalCtx));
+          const chkPointer = extractBoundPointer(comp.checked, scope);
+          if (chkPointer) {
+            if (!boundPaths) boundPaths = Object.create(null);
+            boundPaths.checked = chkPointer;
+            if (!node.valuePath) {
+              node.valuePath = chkPointer;
+            }
+          }
+        } else if (comp.component === 'CheckBox' && node.value !== undefined) {
+          node.checked = toBool(node.value);
+        }
+
+        if (boundPaths) {
+          if (!node.valuePath) {
+            for (let i = 0; i < FALLBACK_VALUE_PATH_PROPS.length; i++) {
+              const p = FALLBACK_VALUE_PATH_PROPS[i];
+              if (boundPaths[p]) {
+                node.valuePath = boundPaths[p];
+                break;
+              }
+            }
+          }
+          node.boundPaths = boundPaths;
+        }
+
+        // Slider specific (spec is steps, fallback to step; avoid coercing DateTimeInput string min/max or losing 0)
+        if (comp.component !== 'DateTimeInput') {
+          if (comp.min !== undefined) node.min = parseFiniteNum(comp.min, 0, dataModel, scope, evalCtx);
+          if (comp.max !== undefined) node.max = parseFiniteNum(comp.max, 100, dataModel, scope, evalCtx);
+          const stepVal = comp.steps !== undefined ? comp.steps : comp.step;
+          if (stepVal !== undefined) node.step = parseFiniteNum(stepVal, 1, dataModel, scope, evalCtx);
+        }
+
+        // ChoicePicker / Select / Chips options (avoid re-evaluating .action in custom options)
+        if (comp.options !== undefined && !(node.isCustom && node.options !== undefined)) {
+          node.options = Array.isArray(comp.options)
+            ? resolveActionItemList(comp.options, dataModel, scope, evalCtx)
+            : resolveDeep(comp.options, dataModel, scope, 0, undefined, evalCtx);
+        }
+        if (comp.component === 'ChoicePicker') {
+          node.filterable = toBool(resolveValue(comp.filterable, dataModel, scope, evalCtx));
+        }
+        if (comp.component === 'ChoicePicker' && Array.isArray(node.options)) {
+          // Official v1.0 spec: variant = "multipleSelection" | "mutuallyExclusive"
+          // Backward compatibility: comp.mutuallyExclusive (boolean)
+          const isMulti = comp.variant === 'multipleSelection' || comp.mutuallyExclusive === false;
+          node.mutuallyExclusive = !isMulti;
+          node.variant = isMulti ? 'multipleSelection' : 'mutuallyExclusive';
+          // Official v1.0: displayStyle = "checkbox" | "chips" | "picker"
+          node.displayStyle = comp.displayStyle || (isMulti ? 'checkbox' : 'picker');
+
+          // Normalize options to uniform { label, value } format (supports string/number/object items)
+          const rawVal = node.value;
+          const currentVals = Array.isArray(rawVal)
+            ? rawVal.map(String)
+            : (rawVal !== undefined && rawVal !== null && rawVal !== '' ? [String(rawVal)] : []);
+          node.selectedValues = currentVals;
+
+          node.options = node.options.map((opt) => {
+            let label = '';
+            let value = '';
+            let hasExplicitValue = false;
+            if (typeof opt === 'object' && opt !== null) {
+              label = opt.label !== undefined ? String(opt.label) : (opt.value !== undefined ? String(opt.value) : '');
+              if (opt.value !== undefined) {
+                value = opt.value;
+                hasExplicitValue = true;
+              } else {
+                value = opt.label;
+              }
+            } else {
+              label = String(opt);
+              value = opt;
+            }
+            const selected = currentVals.includes(String(value)) || (!hasExplicitValue && currentVals.includes(label));
+            return { label, value, selected };
+          });
+
+          const targetVal = currentVals[0];
+          let foundIdx = -1;
+          if (targetVal !== undefined && targetVal !== null) {
             foundIdx = node.options.findIndex(
-              (opt) => String(opt.label) === String(targetVal)
+              (opt) => String(opt.value) === String(targetVal)
             );
+            if (foundIdx < 0) {
+              foundIdx = node.options.findIndex(
+                (opt) => String(opt.label) === String(targetVal)
+              );
+            }
+          }
+          node.selectedIndex = foundIdx >= 0 ? foundIdx : 0;
+          if (foundIdx >= 0) {
+            node.displayLabel = node.options[foundIdx].label;
+          } else {
+            node.displayLabel = targetVal !== undefined && targetVal !== null && targetVal !== '' ? String(targetVal) : 'Please select';
+          }
+          // ChoicePicker maintains uniform array structure (L1)
+          node.isChoiceArray = true;
+        }
+
+        // DateTimeInput specific (CR-C5 & M5: full support for enableDate, enableTime, min/max bounds, and ISO to local time)
+        if (comp.component === 'DateTimeInput') {
+          node.enableDate = comp.enableDate !== false;
+          node.enableTime = Boolean(comp.enableTime);
+          const rawDateStr = node.value ? String(node.value) : '';
+          node.rawIsoValue = rawDateStr;
+          let tz = 'Z';
+          if (rawDateStr.endsWith('Z')) {
+            tz = 'Z';
+          } else {
+            const matchTz = rawDateStr.match(/([+-]\d{2}:?\d{2})$/);
+            if (matchTz) tz = matchTz[1];
+          }
+          node.timezone = tz;
+
+          const parsedVal = parseDateTimeParts(rawDateStr);
+          node.dateValue = parsedVal.date;
+          node.timeValue = parsedVal.time;
+          node.timeSec = parsedVal.timeSec;
+          node.isIso = parsedVal.isIso;
+
+          if (comp.min !== undefined) {
+            const minVal = coerceDynamicString(resolveValue(comp.min, dataModel, scope, evalCtx));
+            node.min = minVal;
+            const minParts = parseDateTimeParts(minVal);
+            node.minDate = minParts.date;
+            node.boundMinDate = minParts.date;
+            node.boundMinTime = minParts.time;
+            node.minTime = (!node.enableDate || !minParts.date || !parsedVal.date || parsedVal.date === minParts.date)
+              ? minParts.time
+              : '';
+          }
+          if (comp.max !== undefined) {
+            const maxVal = coerceDynamicString(resolveValue(comp.max, dataModel, scope, evalCtx));
+            node.max = maxVal;
+            const maxParts = parseDateTimeParts(maxVal);
+            node.maxDate = maxParts.date;
+            node.boundMaxDate = maxParts.date;
+            node.boundMaxTime = maxParts.time;
+            node.maxTime = (!node.enableDate || !maxParts.date || !parsedVal.date || parsedVal.date === maxParts.date)
+              ? maxParts.time
+              : '';
           }
         }
-        node.selectedIndex = foundIdx >= 0 ? foundIdx : 0;
-        if (foundIdx >= 0) {
-          node.displayLabel = node.options[foundIdx].label;
-        } else {
-          node.displayLabel = targetVal !== undefined && targetVal !== null && targetVal !== '' ? String(targetVal) : 'Please select';
-        }
-        // ChoicePicker maintains uniform array structure (L1)
-        node.isChoiceArray = true;
-      }
 
-      // DateTimeInput specific (CR-C5 & M5: full support for enableDate, enableTime, min/max bounds, and ISO to local time)
-      if (comp.component === 'DateTimeInput') {
-        node.enableDate = comp.enableDate !== false;
-        node.enableTime = Boolean(comp.enableTime);
-        const rawDateStr = node.value ? String(node.value) : '';
-        node.rawIsoValue = rawDateStr;
-        let tz = 'Z';
-        if (rawDateStr.endsWith('Z')) {
-          tz = 'Z';
-        } else {
-          const matchTz = rawDateStr.match(/([+-]\d{2}:?\d{2})$/);
-          if (matchTz) tz = matchTz[1];
-        }
-        node.timezone = tz;
-
-        const parsedVal = parseDateTimeParts(rawDateStr);
-        node.dateValue = parsedVal.date;
-        node.timeValue = parsedVal.time;
-        node.timeSec = parsedVal.timeSec;
-        node.isIso = parsedVal.isIso;
-
-        if (comp.min !== undefined) {
-          const minVal = coerceDynamicString(resolveValue(comp.min, dataModel, scope, evalCtx));
-          node.min = minVal;
-          const minParts = parseDateTimeParts(minVal);
-          node.minDate = minParts.date;
-          node.boundMinDate = minParts.date;
-          node.boundMinTime = minParts.time;
-          node.minTime = (!node.enableDate || !minParts.date || !parsedVal.date || parsedVal.date === minParts.date)
-            ? minParts.time
-            : '';
-        }
-        if (comp.max !== undefined) {
-          const maxVal = coerceDynamicString(resolveValue(comp.max, dataModel, scope, evalCtx));
-          node.max = maxVal;
-          const maxParts = parseDateTimeParts(maxVal);
-          node.maxDate = maxParts.date;
-          node.boundMaxDate = maxParts.date;
-          node.boundMaxTime = maxParts.time;
-          node.maxTime = (!node.enableDate || !maxParts.date || !parsedVal.date || parsedVal.date === maxParts.date)
-            ? maxParts.time
-            : '';
-        }
-      }
-
-      // Action binding (lightweight data only, no parent chain, avoids memory bloat, CR-N7 / CR-14)
-      if (comp.action) {
-        node.action = comp.action;
-        if (scope && typeof scope === 'object') {
-          if ('data' in scope) {
-            node.scopeData = scope.data;
-          } else if ('parent' in scope) {
-            const { parent: _parent, ...cleanScope } = scope;
-            node.scopeData = cleanScope;
-          } else {
+        // Action binding (lightweight data only, no parent chain, avoids memory bloat, CR-N7 / CR-14)
+        if (comp.action) {
+          node.action = comp.action;
+          if (scope && typeof scope === 'object') {
+            if ('data' in scope) {
+              node.scopeData = scope.data;
+            } else if ('parent' in scope) {
+              const { parent: _parent, ...cleanScope } = scope;
+              node.scopeData = cleanScope;
+            } else {
+              node.scopeData = scope;
+            }
+          } else if (scope !== undefined && scope !== null) {
             node.scopeData = scope;
           }
-        } else if (scope !== undefined && scope !== null) {
-          node.scopeData = scope;
         }
-      }
 
-      // Validation checks and Button disabled state (CR-N6 / CR-4: failed check sets disabled: true on Button; extracts first failed check message as validationError on input fields, does not disable input)
-      let disabled = false;
-      if (comp.disabled !== undefined) {
-        disabled = toBool(resolveValue(comp.disabled, dataModel, scope, evalCtx));
-      }
-      const checkRes = this._evaluateComponentChecks(surface, comp, scope, evalCtx);
-      if (checkRes.resolvedChecks.length > 0) {
-        node.checks = checkRes.resolvedChecks;
-        if (!checkRes.valid) {
-          node.validationError = checkRes.validationError;
-          // Only Button is disabled on failed check; input fields allow editing to fix validation
-          if (comp.component === 'Button') {
-            disabled = true;
+        // Validation checks and Button disabled state (CR-N6 / CR-4: failed check sets disabled: true on Button; extracts first failed check message as validationError on input fields, does not disable input)
+        let disabled = false;
+        if (comp.disabled !== undefined) {
+          disabled = toBool(resolveValue(comp.disabled, dataModel, scope, evalCtx));
+        }
+        if (comp['@checks'] !== undefined || comp.checks !== undefined) {
+          const checkRes = this._evaluateComponentChecks(surface, comp, scope, evalCtx);
+          if (checkRes.resolvedChecks.length > 0) {
+            node.checks = checkRes.resolvedChecks;
+            if (!checkRes.valid) {
+              node.validationError = checkRes.validationError;
+              // Only Button is disabled on failed check; input fields allow editing to fix validation
+              if (comp.component === 'Button') {
+                disabled = true;
+              }
+            }
           }
         }
-      }
-      if (disabled) {
-        node.disabled = true;
-      }
+        if (disabled) {
+          node.disabled = true;
+        }
 
-      // ================= Child Recursion & ChildList Template Expansion =================
+        // ================= Child Recursion & ChildList Template Expansion =================
 
-      // Case A: Static array children ["id1", "id2"]
-      if (Array.isArray(comp.children)) {
-        for (const childId of comp.children) {
-          const childNode = buildNode(childId, depth + 1, scope, instanceSuffix, nextAncestors);
+        // Case A: Static array children ["id1", "id2"]
+        if (Array.isArray(comp.children)) {
+          for (let i = 0; i < comp.children.length; i++) {
+            const childNode = buildNode(comp.children[i], depth + 1, scope, instanceSuffix);
+            if (childNode) {
+              node.children.push(childNode);
+            }
+          }
+        }
+        // Case B: Single child "id1"
+        else if (comp.child) {
+          const childNode = buildNode(comp.child, depth + 1, scope, instanceSuffix);
           if (childNode) {
             node.children.push(childNode);
           }
         }
-      }
-      // Case B: Single child "id1"
-      else if (comp.child) {
-        const childNode = buildNode(comp.child, depth + 1, scope, instanceSuffix, nextAncestors);
-        if (childNode) {
-          node.children.push(childNode);
-        }
-      }
-      // Case C: Dynamic list template object {"@path": "/restaurants", "componentId": "restaurant_card"}
-      else if (comp.children && typeof comp.children === 'object' && (comp.children.componentId || comp.children['@componentId'])) {
-        const listPath = comp.children['@path'] !== undefined ? comp.children['@path'] : comp.children.path;
-        const templateCompId = comp.children['@componentId'] !== undefined ? comp.children['@componentId'] : comp.children.componentId;
-        const listSegs = resolveSegs(listPath, scope);
-        const listData = getIn(dataModel, listSegs);
+        // Case C: Dynamic list template object {"@path": "/restaurants", "componentId": "restaurant_card"}
+        else if (comp.children && typeof comp.children === 'object' && (comp.children.componentId || comp.children['@componentId'])) {
+          const listPath = comp.children['@path'] !== undefined ? comp.children['@path'] : comp.children.path;
+          const templateCompId = comp.children['@componentId'] !== undefined ? comp.children['@componentId'] : comp.children.componentId;
+          const listSegs = resolveSegs(listPath, scope);
+          const listData = getIn(dataModel, listSegs);
 
-        if (Array.isArray(listData)) {
-          listData.forEach((item, index) => {
-            const itemScope = {
-              base: listSegs.concat(String(index)),
-              index,
-              data: item,
-              parent: scope,
+          if (Array.isArray(listData)) {
+            let baseScopeId = '';
+            if (listSegs.length > 0) {
+              baseScopeId = listSegs.map((s) => String(s).replace(/:/g, '~c')).join(':');
+            }
+            for (let index = 0; index < listData.length; index++) {
+              const item = listData[index];
+              const itemScope = {
+                base: listSegs.concat(String(index)),
+                index,
+                data: item,
+                parent: scope,
+              };
+              // Security isolation: do not Object.assign(itemScope, item), prevents overwriting engine scope (CR-1)
+
+              // Unique collision-resistant instance ID suffix (CR-N4 / OPT-2)
+              const scopeId = baseScopeId ? `${baseScopeId}:${index}` : String(index);
+              const childSuffix = instanceSuffix
+                ? (scopeId.startsWith(instanceSuffix) ? scopeId : `${instanceSuffix}_${scopeId}`)
+                : scopeId;
+
+              const childNode = buildNode(templateCompId, depth + 1, itemScope, childSuffix);
+              if (childNode) {
+                node.children.push(childNode);
+              }
+            }
+          }
+        }
+
+        // Case D: Tabs container resolution (keeps children aligned with tabs indices, CR-N7)
+        if (Array.isArray(comp.tabs)) {
+          node.tabs = comp.tabs.map((tab, tIdx) => {
+            const tabTitle = coerceDynamicString(resolveValue(tab.title, dataModel, scope, evalCtx)) || `Tab ${tIdx + 1}`;
+            let contentNode = null;
+            if (tab.child) {
+              contentNode = buildNode(tab.child, depth + 1, scope, `${instanceSuffix}_tab_${tIdx}`);
+            }
+            // Placeholder node for missing child to maintain index alignment (CR-N7)
+            const finalTabNode = contentNode || {
+              id: `${tab.child || 'empty'}_tab_${tIdx}`,
+              component: 'View',
+              children: [],
+              text: '',
             };
-            // Security isolation: do not Object.assign(itemScope, item), prevents overwriting engine scope (CR-1)
-
-            // Unique collision-resistant instance ID suffix (CR-N4 / OPT-2)
-            const scopeId = Array.isArray(itemScope.base)
-              ? itemScope.base.map((s) => String(s).replace(/:/g, '~c')).join(':')
-              : String(index);
-            const childSuffix = instanceSuffix
-              ? (scopeId.startsWith(instanceSuffix) ? scopeId : `${instanceSuffix}_${scopeId}`)
-              : scopeId;
-
-            const childNode = buildNode(templateCompId, depth + 1, itemScope, childSuffix, nextAncestors);
-            if (childNode) {
-              node.children.push(childNode);
-            }
+            node.children.push(finalTabNode);
+            return {
+              title: tabTitle,
+              childId: tab.child,
+              childIndex: tIdx,
+            };
           });
+          node.activeTab = comp.activeTab || 0;
         }
-      }
 
-      // Case D: Tabs container resolution (keeps children aligned with tabs indices, CR-N7)
-      if (Array.isArray(comp.tabs)) {
-        node.tabs = comp.tabs.map((tab, tIdx) => {
-          const tabTitle = coerceDynamicString(resolveValue(tab.title, dataModel, scope, evalCtx)) || `Tab ${tIdx + 1}`;
-          let contentNode = null;
-          if (tab.child) {
-            contentNode = buildNode(tab.child, depth + 1, scope, `${instanceSuffix}_tab_${tIdx}`, nextAncestors);
+        // Case E: Modal trigger and content resolution (CR-15: named field storage)
+        if (comp.component === 'Modal' || comp.trigger || comp.content) {
+          if (comp.trigger) {
+            const trigNode = buildNode(comp.trigger, depth + 1, scope, `${instanceSuffix}_modal_trig`);
+            if (trigNode) {
+              node.triggerNode = trigNode;
+              node.children.push(trigNode);
+            }
           }
-          // Placeholder node for missing child to maintain index alignment (CR-N7)
-          const finalTabNode = contentNode || {
-            id: `${tab.child || 'empty'}_tab_${tIdx}`,
-            component: 'View',
-            children: [],
-            text: '',
-          };
-          node.children.push(finalTabNode);
-          return {
-            title: tabTitle,
-            childId: tab.child,
-            childIndex: tIdx,
-          };
-        });
-        node.activeTab = comp.activeTab || 0;
-      }
-
-      // Case E: Modal trigger and content resolution (CR-15: named field storage)
-      if (comp.component === 'Modal' || comp.trigger || comp.content) {
-        if (comp.trigger) {
-          const trigNode = buildNode(comp.trigger, depth + 1, scope, `${instanceSuffix}_modal_trig`, nextAncestors);
-          if (trigNode) {
-            node.triggerNode = trigNode;
-            node.children.push(trigNode);
-          }
-        }
-        if (comp.content) {
-          const cntNode = buildNode(comp.content, depth + 1, scope, `${instanceSuffix}_modal_cnt`, nextAncestors);
-          if (cntNode) {
-            node.contentNode = cntNode;
-            // Push contentNode to children[1] only if triggerNode exists to prevent misaligned indices:
-            if (node.triggerNode) {
-              node.children.push(cntNode);
+          if (comp.content) {
+            const cntNode = buildNode(comp.content, depth + 1, scope, `${instanceSuffix}_modal_cnt`);
+            if (cntNode) {
+              node.contentNode = cntNode;
+              // Push contentNode to children[1] only if triggerNode exists to prevent misaligned indices:
+              if (node.triggerNode) {
+                node.children.push(cntNode);
+              }
             }
           }
         }
-      }
 
-      // Row flex layout optimization:
-      // 1. When Row specifies spaceBetween, center, end, spaceAround, spaceEvenly and children lack explicit weight,
-      //    children should maintain content-adaptive width (flex: 0 0 auto) rather than forced flex: 1 1 0%,
-      //    allowing free space to distribute properly along the main axis.
-      // 2. When Row is default (start or unspecified) and children lack explicit weight, if a child contains Column,
-      //    Column should fill available space (width: 100% per spec), keeping fixed headers and right-hand endpoints at opposite ends.
-      if (comp.component === 'Row' && node.children && node.children.length > 0) {
-        const isDistributed = ['spaceBetween', 'center', 'end', 'spaceAround', 'spaceEvenly'].includes(node.justify);
-        const hasWeightedChild = node.children.some((c) => c.weight !== undefined);
-        if (isDistributed && !hasWeightedChild) {
-          node.children.forEach((c) => {
-            if (c.weight === undefined) {
-              c.flexStyle = 'flex: 0 0 auto;';
+        // Row flex layout optimization:
+        // 1. When Row specifies spaceBetween, center, end, spaceAround, spaceEvenly and children lack explicit weight,
+        //    children should maintain content-adaptive width (flex: 0 0 auto) rather than forced flex: 1 1 0%,
+        //    allowing free space to distribute properly along the main axis.
+        // 2. When Row is default (start or unspecified) and children lack explicit weight, if a child contains Column,
+        //    Column should fill available space (width: 100% per spec), keeping fixed headers and right-hand endpoints at opposite ends.
+        if (comp.component === 'Row' && node.children && node.children.length > 0) {
+          const isDistributed = DISTRIBUTED_JUSTIFY_SET.has(node.justify);
+          const hasWeightedChild = node.children.some((c) => c.weight !== undefined);
+          if (isDistributed && !hasWeightedChild) {
+            for (let i = 0; i < node.children.length; i++) {
+              const c = node.children[i];
+              if (c.weight === undefined) {
+                c.flexStyle = 'flex: 0 0 auto;';
+              }
             }
-          });
-        } else if (!isDistributed) {
-          node.children.forEach((c) => {
-            if (c.component === 'Column' && c.weight === undefined) {
-              c.flexStyle = 'flex: 1 1 0%; min-width: 0;';
+          } else if (!isDistributed) {
+            for (let i = 0; i < node.children.length; i++) {
+              const c = node.children[i];
+              if (c.component === 'Column' && c.weight === undefined) {
+                c.flexStyle = 'flex: 1 1 0%; min-width: 0;';
+              }
             }
-          });
+          }
         }
-      }
 
-      return node;
+        return node;
+      } finally {
+        ancestors.delete(ancestorKey);
+      }
     };
 
-    const rootNode = buildNode('root', 0, null, '', new Set());
+    const rootNode = buildNode('root', 0, null, '');
     if (rootNode && surface.theme) {
       rootNode.theme = surface.theme;
     }
@@ -2374,6 +2430,12 @@ class A2UIEngine {
   _resolveComponentInstance(surfaceId, instanceId) {
     const surface = this.surfaces.get(surfaceId);
     if (!surface) return null;
+
+    if (surface.instancesDirty) {
+      try {
+        this.getRenderTree(surfaceId);
+      } catch (_) {}
+    }
 
     const inst = surface.instances.get(instanceId);
     let comp = inst ? inst.comp : surface.components.get(instanceId);
@@ -2631,6 +2693,13 @@ class A2UIEngine {
           console.error('Listener notify error:', e);
         }
       }
+      for (const invListener of this.invalidationListeners) {
+        try {
+          invListener(sId, { deleted: true });
+        } catch (e) {
+          console.error('Invalidation listener error:', e);
+        }
+      }
     }
   }
 
@@ -2645,6 +2714,7 @@ class A2UIEngine {
     this.executedFunctionCalls.clear();
     this.surfaces.clear();
     this.listeners.clear();
+    this.invalidationListeners.clear();
     this.outboundListeners.clear();
     this.errorListeners.clear();
     this.rendererFunctions.clear();

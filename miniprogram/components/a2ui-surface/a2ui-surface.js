@@ -42,6 +42,14 @@ function collectOverlayOpenProps(rootNode, out = new Map()) {
 function syncOverlayUiStateFromTrees(instance, oldTree, newTree, updates) {
   const uiState = (instance && instance.data && instance.data.uiState) || null;
   if (!uiState || !newTree) return uiState;
+  let hasTrackedOverlay = false;
+  for (const k in uiState) {
+    if (Object.prototype.hasOwnProperty.call(uiState, k) && k.endsWith('_open')) {
+      hasTrackedOverlay = true;
+      break;
+    }
+  }
+  if (!hasTrackedOverlay) return uiState;
   const newOverlays = collectOverlayOpenProps(newTree);
   if (newOverlays.size === 0) return uiState;
   const oldOverlays = collectOverlayOpenProps(oldTree);
@@ -358,7 +366,15 @@ Component({
         });
         if (typeof unsubErr === 'function') unsubs.push(unsubErr);
       }
-      if (typeof engineInstance.subscribe === 'function') {
+      if (typeof engineInstance.subscribeInvalidation === 'function') {
+        const unsubInv = engineInstance.subscribeInvalidation((sId) => {
+          if (this._isUnmounted || attachedEngineGen !== (this._engineGen || 0)) return;
+          if ((sId === this.data.surfaceId || !this.data.surfaceId) && !this._isHandlingInput) {
+            this._scheduleSurfaceRefresh(sId || this.data.surfaceId, engineInstance, this._sessionEpoch || 0);
+          }
+        });
+        if (typeof unsubInv === 'function') unsubs.push(unsubInv);
+      } else if (typeof engineInstance.subscribe === 'function') {
         const unsubTree = engineInstance.subscribe((sId, _newTree) => {
           if (this._isUnmounted || attachedEngineGen !== (this._engineGen || 0)) return;
           if ((sId === this.data.surfaceId || !this.data.surfaceId) && !this._isHandlingInput) {
@@ -380,7 +396,15 @@ Component({
         if (!currentEngine || currentEngine !== expectedEngine) return;
         const sid = this.data.surfaceId || targetSurfaceId;
         if (!sid) return;
-        const liveTree = currentEngine.getRenderTree(sid);
+        let liveTree = null;
+        try {
+          liveTree = currentEngine.getRenderTree(sid);
+        } catch (err) {
+          if (typeof currentEngine.emitError === 'function') {
+            currentEngine.emitError(sid, 'EXECUTION_ERROR', '/', err.message || String(err));
+          }
+          return;
+        }
         this._applyTreeUpdate(this.data.localRenderTree, liveTree, sid);
       });
     },

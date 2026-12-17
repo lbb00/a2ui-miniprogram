@@ -287,31 +287,32 @@ function isFunctionCall(val) {
 /**
  * Recursively resolves all @path and expressions in object or array (supports scope and circular reference protection)
  */
-function resolveDeep(target, dataModel, scope = null, depth = 0, seen = new WeakSet(), extraCtx = null) {
+function resolveDeep(target, dataModel, scope = null, depth = 0, seen = null, extraCtx = null) {
   if (target == null) return target;
   if (typeof target !== 'object') {
     return resolveValue(target, dataModel, scope, extraCtx);
   }
-
-  // Protection against depth overflow and circular reference crashes (SEC-H2)
-  if (depth > 32 || seen.has(target)) {
-    return target;
-  }
-  seen.add(target);
 
   // In deep resolution, only resolve explicit 1.0 @path or function calls to avoid corrupting business data with 'path' keys
   if (isPathBinding(target, true) || isFunctionCall(target)) {
     return resolveValue(target, dataModel, scope, extraCtx);
   }
 
+  // Protection against depth overflow and circular reference crashes (SEC-H2)
+  const visited = seen || new WeakSet();
+  if (depth > 32 || visited.has(target)) {
+    return target;
+  }
+  visited.add(target);
+
   if (Array.isArray(target)) {
-    return target.map((item) => resolveDeep(item, dataModel, scope, depth + 1, seen, extraCtx));
+    return target.map((item) => resolveDeep(item, dataModel, scope, depth + 1, visited, extraCtx));
   }
 
   const result = {};
   for (const key of Object.keys(target)) {
     if (key === '__proto__' || key === 'prototype' || key === 'constructor') continue;
-    result[key] = resolveDeep(target[key], dataModel, scope, depth + 1, seen, extraCtx);
+    result[key] = resolveDeep(target[key], dataModel, scope, depth + 1, visited, extraCtx);
   }
   return result;
 }

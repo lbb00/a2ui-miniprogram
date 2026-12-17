@@ -17,10 +17,16 @@ function escapeUiStateSuffix(raw) {
   return String(raw == null ? 'def' : raw).replace(RESERVED_UI_SUFFIX_PATTERN, (_, s) => `_u${s}`);
 }
 
+const NUMERIC_KEY_RE = /^\d+$/;
+const PLAIN_ALNUM_RE = /^[a-zA-Z0-9]+$/;
+
 /**
  * Injective, collision-free uiKey encoder safe for WeChat setData property paths.
  */
 function encodeUiKey(id) {
+  if (typeof id === 'string' && PLAIN_ALNUM_RE.test(id)) {
+    return id;
+  }
   return escapeUiStateSuffix(id)
     .replace(/[^a-zA-Z0-9_]/g, (ch) => `_u${ch.charCodeAt(0).toString(16)}_`);
 }
@@ -39,9 +45,13 @@ function parsePointer(path) {
   if (path === '' || path === '/') return [];
 
   const clean = path.startsWith('/') ? path.slice(1) : path;
-  return clean.split('/').map((seg) => {
-    return seg.replace(/~1/g, '/').replace(/~0/g, '~');
-  });
+  if (clean.indexOf('/') === -1) {
+    return [clean.indexOf('~') === -1 ? clean : clean.replace(/~1/g, '/').replace(/~0/g, '~')];
+  }
+  if (clean.indexOf('~') === -1) {
+    return clean.split('/');
+  }
+  return clean.split('/').map((seg) => seg.replace(/~1/g, '/').replace(/~0/g, '~'));
 }
 
 /**
@@ -159,6 +169,18 @@ function resolveSegs(path, scope) {
   if (path.startsWith('/')) {
     return parsePointer(path);
   }
+  if (
+    scope &&
+    scope.base &&
+    Array.isArray(scope.base) &&
+    path !== '' &&
+    path !== '.' &&
+    path !== '..' &&
+    path.indexOf('/') === -1 &&
+    path.indexOf('~') === -1
+  ) {
+    return scope.base.concat(path);
+  }
   // Relative path
   const relSegs = parsePointer(path);
   if (scope && scope.base && Array.isArray(scope.base)) {
@@ -271,6 +293,124 @@ function isDeepEqual(a, b, maxDepth = 5) {
   return true;
 }
 
+function appendKeyPath(rootPrefix, key) {
+  if (NUMERIC_KEY_RE.test(key)) {
+    return rootPrefix ? `${rootPrefix}[${key}]` : `[${key}]`;
+  }
+  return rootPrefix ? `${rootPrefix}.${key}` : key;
+}
+
+function appendChildIndexPath(rootPrefix, index) {
+  return rootPrefix ? `${rootPrefix}.children[${index}]` : `children[${index}]`;
+}
+
+function diffTreeProperty(key, oldTree, newTree, rootPrefix, options, patches, activeId) {
+  if (key === 'children') {
+    const oldChildren = oldTree.children || [];
+    const newChildren = newTree.children || [];
+    if (!Array.isArray(oldChildren) || !Array.isArray(newChildren)) {
+      patches[appendKeyPath(rootPrefix, 'children')] = newChildren;
+    } else if (oldChildren.length === newChildren.length) {
+      for (let i = 0; i < newChildren.length; i++) {
+        computeTreePatches(
+          oldChildren[i],
+          newChildren[i],
+          appendChildIndexPath(rootPrefix, i),
+          options,
+          patches
+        );
+      }
+    } else if (newChildren.length > oldChildren.length && oldChildren.length > 0) {
+      const oldLen = oldChildren.length;
+      let prefixMatches = true;
+      for (let i = 0; i < oldLen; i++) {
+        const oChild = oldChildren[i];
+        const nChild = newChildren[i];
+        const oId = (oChild && typeof oChild === 'object') ? oChild.id : oChild;
+        const nId = (nChild && typeof nChild === 'object') ? nChild.id : nChild;
+        if (oId !== nId || oId === undefined) {
+          prefixMatches = false;
+          break;
+        }
+      }
+
+      if (prefixMatches) {
+        // Deep diff on prefix children
+        for (let i = 0; i < oldLen; i++) {
+          computeTreePatches(
+            oldChildren[i],
+            newChildren[i],
+            appendChildIndexPath(rootPrefix, i),
+            options,
+            patches
+          );
+        }
+        // Transmit only incremental index patches
+        for (let i = oldLen; i < newChildren.length; i++) {
+          patches[appendChildIndexPath(rootPrefix, i)] = newChildren[i];
+        }
+      } else {
+        patches[appendKeyPath(rootPrefix, 'children')] = newChildren;
+      }
+    } else {
+      patches[appendKeyPath(rootPrefix, 'children')] = newChildren;
+    }
+    return;
+  }
+
+  if (
+    (key === 'triggerNode' || key === 'contentNode') &&
+    oldTree[key] &&
+    newTree[key] &&
+    typeof oldTree[key] === 'object' &&
+    typeof newTree[key] === 'object'
+  ) {
+    computeTreePatches(
+      oldTree[key],
+      newTree[key],
+      appendKeyPath(rootPrefix, key),
+      options,
+      patches
+    );
+    return;
+  }
+
+  // Intercept controlled text input value writes to avoid cursor jumping,
+  // while allowing non-text controls (Switch, ChoicePicker, Chips, Slider, etc.) and programmatic resets.
+  if (
+    activeId &&
+    (newTree.id === activeId || newTree.sourceId === activeId) &&
+    (newTree.component === 'TextField' || newTree.component === 'Search') &&
+    key === 'value' &&
+    !options.forceValueUpdate
+  ) {
+    return;
+  }
+
+  const oldVal = oldTree[key];
+  const newVal = newTree[key];
+
+  if (typeof newVal === 'object' && newVal !== null && typeof oldVal === 'object' && oldVal !== null) {
+    if (!isDeepEqual(oldVal, newVal)) {
+      patches[appendKeyPath(rootPrefix, key)] = newVal;
+    }
+  } else if (oldVal !== newVal) {
+    let patchVal = newVal;
+    if (patchVal === undefined) {
+      if (typeof oldVal === 'boolean' || key === 'disabled') {
+        patchVal = false;
+      } else if (typeof oldVal === 'string' || key === 'validationError') {
+        patchVal = '';
+      } else if (Array.isArray(oldVal)) {
+        patchVal = [];
+      } else {
+        patchVal = null;
+      }
+    }
+    patches[appendKeyPath(rootPrefix, key)] = patchVal;
+  }
+}
+
 /**
  * Recursively compute differential patches between old and new render trees
  * Designed specifically for targeted WeChat MiniProgram setData updates:
@@ -291,112 +431,15 @@ function computeTreePatches(oldTree, newTree, rootPrefix = 'localRenderTree', op
   }
 
   const activeId = options.activeComponentId;
-  const allKeys = new Set([...Object.keys(oldTree), ...Object.keys(newTree)]);
-
-  for (const key of allKeys) {
-    if (key === 'children') {
-      const oldChildren = oldTree.children || [];
-      const newChildren = newTree.children || [];
-      if (!Array.isArray(oldChildren) || !Array.isArray(newChildren)) {
-        patches[toPropertyPath(['children'], rootPrefix)] = newChildren;
-      } else if (oldChildren.length === newChildren.length) {
-        for (let i = 0; i < newChildren.length; i++) {
-          computeTreePatches(
-            oldChildren[i],
-            newChildren[i],
-            toPropertyPath(['children', i], rootPrefix),
-            options,
-            patches
-          );
-        }
-      } else if (newChildren.length > oldChildren.length && oldChildren.length > 0) {
-        const oldLen = oldChildren.length;
-        let prefixMatches = true;
-        for (let i = 0; i < oldLen; i++) {
-          const oChild = oldChildren[i];
-          const nChild = newChildren[i];
-          const oId = (oChild && typeof oChild === 'object') ? oChild.id : oChild;
-          const nId = (nChild && typeof nChild === 'object') ? nChild.id : nChild;
-          if (oId !== nId || oId === undefined) {
-            prefixMatches = false;
-            break;
-          }
-        }
-
-        if (prefixMatches) {
-          // Deep diff on prefix children
-          for (let i = 0; i < oldLen; i++) {
-            computeTreePatches(
-              oldChildren[i],
-              newChildren[i],
-              toPropertyPath(['children', i], rootPrefix),
-              options,
-              patches
-            );
-          }
-          // Transmit only incremental index patches
-          for (let i = oldLen; i < newChildren.length; i++) {
-            patches[toPropertyPath(['children', i], rootPrefix)] = newChildren[i];
-          }
-        } else {
-          patches[toPropertyPath(['children'], rootPrefix)] = newChildren;
-        }
-      } else {
-        patches[toPropertyPath(['children'], rootPrefix)] = newChildren;
-      }
-    } else if (
-      (key === 'triggerNode' || key === 'contentNode') &&
-      oldTree[key] &&
-      newTree[key] &&
-      typeof oldTree[key] === 'object' &&
-      typeof newTree[key] === 'object'
-    ) {
-      computeTreePatches(
-        oldTree[key],
-        newTree[key],
-        toPropertyPath([key], rootPrefix),
-        options,
-        patches
-      );
-    } else {
-      // Intercept controlled text input value writes to avoid cursor jumping,
-      // while allowing non-text controls (Switch, ChoicePicker, Chips, Slider, etc.) and programmatic resets.
-      if (
-        activeId &&
-        (newTree.id === activeId || newTree.sourceId === activeId) &&
-        (newTree.component === 'TextField' || newTree.component === 'Search') &&
-        key === 'value' &&
-        !options.forceValueUpdate
-      ) {
-        continue;
-      }
-
-      const oldVal = oldTree[key];
-      const newVal = newTree[key];
-
-      if (typeof newVal === 'object' && newVal !== null && typeof oldVal === 'object' && oldVal !== null) {
-        if (!isDeepEqual(oldVal, newVal)) {
-          patches[toPropertyPath([key], rootPrefix)] = newVal;
-        }
-      } else if (oldVal !== newVal) {
-        let patchVal = newVal;
-        if (patchVal === undefined) {
-          if (typeof oldVal === 'boolean' || key === 'disabled') {
-            patchVal = false;
-          } else if (typeof oldVal === 'string' || key === 'validationError') {
-            patchVal = '';
-          } else if (Array.isArray(oldVal)) {
-            patchVal = [];
-          } else if (typeof oldVal === 'object') {
-            patchVal = null;
-          } else if (typeof oldVal === 'number') {
-            patchVal = null;
-          } else {
-            patchVal = null;
-          }
-        }
-        patches[toPropertyPath([key], rootPrefix)] = patchVal;
-      }
+  const oldKeys = Object.keys(oldTree);
+  for (let i = 0; i < oldKeys.length; i++) {
+    diffTreeProperty(oldKeys[i], oldTree, newTree, rootPrefix, options, patches, activeId);
+  }
+  const newKeys = Object.keys(newTree);
+  for (let i = 0; i < newKeys.length; i++) {
+    const key = newKeys[i];
+    if (!hasOwn(oldTree, key)) {
+      diffTreeProperty(key, oldTree, newTree, rootPrefix, options, patches, activeId);
     }
   }
 

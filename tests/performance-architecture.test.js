@@ -506,6 +506,174 @@ console.log('\n👉 [7/7] Verify Blue Team Defensive Architecture Hardening');
   console.log('   ✓ Blue Team defensive hardening: deletions, array shrinkage, input reset & unmount safety verified');
 }
 
+// ====================================================================
+// [7] P1/P2: subscribeInvalidation, single-build coalescing & lazy instances
+// ====================================================================
+console.log('\n👉 [7/7] Verify subscribeInvalidation, single-build coalescing & lazy instances');
+{
+  const invEngine = new A2UIEngine();
+  const invEvents = [];
+  const unsubInv = invEngine.subscribeInvalidation((sid, meta) => {
+    invEvents.push({ sid, meta });
+  });
+
+  invEngine.process([
+    {
+      createSurface: {
+        surfaceId: 'surf_lazy',
+        dataModel: {
+          items: [
+            { label: 'Alpha', tag: 'A' },
+            { label: 'Beta', tag: 'B' },
+          ],
+        },
+        components: [
+          { id: 'root', component: 'Column', children: { '@path': '/items', '@componentId': 'btn_row' } },
+          {
+            id: 'btn_row',
+            component: 'Button',
+            text: { '@path': 'label' },
+            action: { event: { name: 'pick', context: { itemTag: { '@path': 'tag' } } } },
+          },
+        ],
+      },
+    },
+  ]);
+
+  // 1. Lazy surface.instances materialization without eager subscribe()
+  let eagerBuilds = 0;
+  const origGetTree = invEngine.getRenderTree.bind(invEngine);
+  invEngine.getRenderTree = (id) => {
+    eagerBuilds++;
+    return origGetTree(id);
+  };
+
+  invEngine.process([
+    {
+      updateDataModel: {
+        surfaceId: 'surf_lazy',
+        path: '/items',
+        value: [
+          { label: 'Alpha', tag: 'A' },
+          { label: 'Beta-2', tag: 'B2' },
+          { label: 'Gamma', tag: 'G3' },
+        ],
+      },
+    },
+  ]);
+  assert.strictEqual(eagerBuilds, 0, 'notify() must not eagerly build render tree without tree listeners');
+
+  const lazyAction = invEngine.createActionMessage('surf_lazy', 'btn_row_items:2');
+  assert.strictEqual(eagerBuilds, 1, '_resolveComponentInstance must lazily materialize dirty instances once');
+  assert.strictEqual(lazyAction.renderer_to_agent.action.context.itemTag, 'G3');
+
+  // 2. subscribeInvalidation deletion notifications & destroy cleanup
+  assert.deepStrictEqual(invEvents[0], { sid: 'surf_lazy', meta: { deleted: false } });
+  invEngine.process([{ deleteSurface: { surfaceId: 'surf_lazy' } }]);
+  assert.deepStrictEqual(invEvents[invEvents.length - 1], { sid: 'surf_lazy', meta: { deleted: true } });
+
+  invEngine.process([
+    {
+      createSurface: {
+        surfaceId: 'surf_clear',
+        components: [{ id: 'root', component: 'Text', text: 'hi' }],
+      },
+    },
+  ]);
+  invEngine.clear();
+  assert.deepStrictEqual(invEvents[invEvents.length - 1], { sid: 'surf_clear', meta: { deleted: true } });
+  unsubInv();
+  assert.strictEqual(invEngine.invalidationListeners.size, 0);
+  invEngine.destroy();
+
+  // 3. Attached <a2ui-surface> 50-msg burst coalesces to 1 getRenderTree build and 1 setData call
+  let surfaceDef = null;
+  global.Component = (def) => { surfaceDef = def; };
+  delete require.cache[require.resolve('../miniprogram/components/a2ui-surface/a2ui-surface.js')];
+  require('../miniprogram/components/a2ui-surface/a2ui-surface.js');
+
+  const scheduledCallbacks = [];
+  const prevWx = global.wx;
+  global.wx = { nextTick(cb) { scheduledCallbacks.push(cb); } };
+  try {
+    const burstEngine = new A2UIEngine();
+    burstEngine.process([
+      {
+        createSurface: {
+          surfaceId: 'surf_burst',
+          dataModel: { text: '0' },
+          components: [
+            { id: 'root', component: 'Column', children: ['md_txt'] },
+            { id: 'md_txt', component: 'Markdown', text: { '@path': '/text' } },
+          ],
+        },
+      },
+    ]);
+
+    let treeBuilds = 0;
+    const origBurstTree = burstEngine.getRenderTree.bind(burstEngine);
+    burstEngine.getRenderTree = (id) => {
+      treeBuilds++;
+      return origBurstTree(id);
+    };
+
+    let setDataCalls = 0;
+    let lastPatch = null;
+    const surfaceInst = {
+      data: { surfaceId: 'surf_burst', localRenderTree: null, uiState: {} },
+      setData(patch, cb) {
+        setDataCalls++;
+        lastPatch = patch;
+        if (patch && patch.localRenderTree !== undefined) {
+          this.data.localRenderTree = patch.localRenderTree;
+        }
+        if (typeof cb === 'function') cb();
+      },
+      triggerEvent: () => {},
+    };
+    Object.assign(surfaceInst, surfaceDef.methods);
+    surfaceDef.lifetimes.attached.call(surfaceInst);
+    surfaceInst.setEngine(burstEngine);
+
+    // Reset counters after initial setEngine sync
+    treeBuilds = 0;
+    setDataCalls = 0;
+
+    for (let i = 1; i <= 50; i++) {
+      burstEngine.process([
+        { updateDataModel: { surfaceId: 'surf_burst', path: '/text', value: `Chunk **${i}**` } },
+      ]);
+    }
+    assert.strictEqual(treeBuilds, 0, 'Streaming burst must not build trees before frame tick');
+    assert.strictEqual(scheduledCallbacks.length, 1, '50 messages must schedule only 1 wx.nextTick');
+    scheduledCallbacks[0]();
+    assert.strictEqual(treeBuilds, 1, 'Coalesced frame must build render tree once');
+    assert.strictEqual(setDataCalls, 1, 'Coalesced frame must issue only 1 setData');
+    assert.strictEqual(surfaceInst.data.localRenderTree.children[0].text, 'Chunk **50**');
+
+    // Verify tracked overlay uiState reconciliation still syncs _open changes
+    surfaceInst.data.uiState = { dlg_open: false };
+    const overlayOld = { id: 'root', component: 'Column', children: [{ id: 'dlg', uiKey: 'dlg', component: 'Modal', open: false }] };
+    const overlayNew = { id: 'root', component: 'Column', children: [{ id: 'dlg', uiKey: 'dlg', component: 'Modal', open: true }] };
+    surfaceInst._applyTreeUpdate(overlayOld, overlayNew, 'surf_burst');
+    assert.strictEqual(lastPatch['uiState.dlg_open'], true, 'Tracked modal _open state must still synchronize');
+    surfaceDef.lifetimes.detached.call(surfaceInst);
+    assert.strictEqual(burstEngine.invalidationListeners.size, 0, 'Detaching surface must unsubscribe invalidation listener');
+    burstEngine.destroy();
+  } finally {
+    global.wx = prevWx;
+  }
+
+  // 4. Relative .. and ~0/~1 RFC 6901 pointer edge cases under fast-path resolveSegs
+  const { resolveSegs, parsePointer } = require('../miniprogram/core/pointer');
+  assert.deepStrictEqual(parsePointer('/a~1b/c~0d'), ['a/b', 'c~d']);
+  assert.deepStrictEqual(parsePointer('single'), ['single']);
+  assert.deepStrictEqual(resolveSegs('done', { base: ['items', '0'] }), ['items', '0', 'done']);
+  assert.deepStrictEqual(resolveSegs('../global', { base: ['items', '0'] }), ['items', 'global']);
+
+  console.log('   ✓ P1/P2 subscribeInvalidation, single-build coalescing, lazy instances & pointer edges verified');
+}
+
 console.log('\n================================================================');
 console.log('🎉 All Round 11 & Blue Team architecture tests passed 100%!');
 console.log('================================================================\n');
