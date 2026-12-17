@@ -4,6 +4,26 @@
  */
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const RESERVED_UI_STATE_SUFFIXES = ['u', 'filter', 'playing', 'open', 'dismissed', 'hidden'];
+const RESERVED_UI_SUFFIX_PATTERN = new RegExp(
+  `_(${RESERVED_UI_STATE_SUFFIXES.map((s) => (s === 'u' ? 'u' : `${s}$`)).join('|')})`,
+  'g'
+);
+
+/**
+ * Escapes reserved uiState suffixes so component IDs never collide with sibling suffix slots.
+ */
+function escapeUiStateSuffix(raw) {
+  return String(raw == null ? 'def' : raw).replace(RESERVED_UI_SUFFIX_PATTERN, (_, s) => `_u${s}`);
+}
+
+/**
+ * Injective, collision-free uiKey encoder safe for WeChat setData property paths.
+ */
+function encodeUiKey(id) {
+  return escapeUiStateSuffix(id)
+    .replace(/[^a-zA-Z0-9_]/g, (ch) => `_u${ch.charCodeAt(0).toString(16)}_`);
+}
 
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -385,6 +405,8 @@ function computeTreePatches(oldTree, newTree, rootPrefix = 'localRenderTree', op
 
 module.exports = {
   FORBIDDEN_KEYS,
+  escapeUiStateSuffix,
+  encodeUiKey,
   parsePointer,
   toPointer,
   getIn,

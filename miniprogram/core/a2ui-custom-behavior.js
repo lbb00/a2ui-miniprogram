@@ -8,6 +8,8 @@
  */
 
 /* global Behavior */
+const { encodeUiKey } = require('./pointer');
+
 const a2uiCustomBehavior = (typeof Behavior === 'function')
   ? Behavior({
       properties: {
@@ -139,7 +141,7 @@ const a2uiCustomBehavior = (typeof Behavior === 'function')
         _resolveUiKey() {
           const node = this.data && this.data.node;
           if (!node) return 'def';
-          return node.uiKey || String(node.id || 'def').replace(/[^a-zA-Z0-9_]/g, '_');
+          return node.uiKey || encodeUiKey(node.id);
         },
 
         /**

@@ -4,6 +4,7 @@
  */
 
 /* global Behavior */
+const { encodeUiKey } = require('./pointer');
 
 function filterChoiceOptions(options, query) {
   if (!Array.isArray(options) || options.length === 0) return [];
@@ -227,7 +228,7 @@ const a2uiNodeEventsBehavior = (typeof Behavior === 'function')
           let value = [index];
           let resolved = false;
           if (node && Array.isArray(node.options)) {
-            const key = uikey || node.uiKey || String(id || 'def').replace(/[^a-zA-Z0-9_]/g, '_');
+            const key = uikey || node.uiKey || encodeUiKey(id);
             const query = node.filterable && this.data.uiState ? this.data.uiState[`${key}_filter`] : '';
             const visibleOptions = node.filterable ? filterChoiceOptions(node.options, query) : node.options;
             const opt = visibleOptions[index];

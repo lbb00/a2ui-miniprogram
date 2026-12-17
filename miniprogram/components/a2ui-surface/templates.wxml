@@ -38,6 +38,7 @@ module.exports = {
 
 <!-- ==================== LEVEL 0 Template ==================== -->
 <template name="tmpl_0_node">
+  <block wx:if="{{i && i.visible !== false}}">
   <!-- 1. Column -->
   <view wx:if="{{i.component === 'Column'}}" class="a2ui-column a2ui-align-{{i.align}} a2ui-justify-{{i.justify}}">
     <block wx:for="{{i.children}}" wx:key="id">
@@ -293,11 +294,13 @@ module.exports = {
       <template is="tmpl_1_node" data="{{ i: item, surfaceId, uiState }}" />
     </block>
   </view>
+  </block>
 </template>
 
 
 <!-- ==================== LEVEL 1 Template ==================== -->
 <template name="tmpl_1_node">
+  <block wx:if="{{i && i.visible !== false}}">
   <!-- 1. Column -->
   <view wx:if="{{i.component === 'Column'}}" class="a2ui-column a2ui-align-{{i.align}} a2ui-justify-{{i.justify}}">
     <block wx:for="{{i.children}}" wx:key="id">
@@ -553,11 +556,13 @@ module.exports = {
       <template is="tmpl_2_node" data="{{ i: item, surfaceId, uiState }}" />
     </block>
   </view>
+  </block>
 </template>
 
 
 <!-- ==================== LEVEL 2 Template ==================== -->
 <template name="tmpl_2_node">
+  <block wx:if="{{i && i.visible !== false}}">
   <!-- 1. Column -->
   <view wx:if="{{i.component === 'Column'}}" class="a2ui-column a2ui-align-{{i.align}} a2ui-justify-{{i.justify}}">
     <block wx:for="{{i.children}}" wx:key="id">
@@ -813,11 +818,13 @@ module.exports = {
       <template is="tmpl_3_node" data="{{ i: item, surfaceId, uiState }}" />
     </block>
   </view>
+  </block>
 </template>
 
 
 <!-- ==================== LEVEL 3 Template ==================== -->
 <template name="tmpl_3_node">
+  <block wx:if="{{i && i.visible !== false}}">
   <!-- 1. Column -->
   <view wx:if="{{i.component === 'Column'}}" class="a2ui-column a2ui-align-{{i.align}} a2ui-justify-{{i.justify}}">
     <block wx:for="{{i.children}}" wx:key="id">
@@ -1073,11 +1080,13 @@ module.exports = {
       <template is="tmpl_4_node" data="{{ i: item, surfaceId, uiState }}" />
     </block>
   </view>
+  </block>
 </template>
 
 
 <!-- ==================== LEVEL 4 Template ==================== -->
 <template name="tmpl_4_node">
+  <block wx:if="{{i && i.visible !== false}}">
   <!-- 1. Column -->
   <view wx:if="{{i.component === 'Column'}}" class="a2ui-column a2ui-align-{{i.align}} a2ui-justify-{{i.justify}}">
     <block wx:for="{{i.children}}" wx:key="id">
@@ -1333,4 +1342,5 @@ module.exports = {
       <a2ui-surface-layer node="{{item}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" generic:a2ui-custom-node="a2ui-custom-node" />
     </block>
   </view>
+  </block>
 </template>

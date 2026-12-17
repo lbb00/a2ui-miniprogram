@@ -1269,6 +1269,68 @@ async function run() {
     assert.strictEqual(ok.rendererFunctionResponse.value.msg, 'C:\\ SafeText (USD)');
   });
 
+  await check('37. encodeUiKey avoids collisions for _dismissed and _hidden UI-state suffixes', () => {
+    const { encodeUiKey } = require('../miniprogram/core/engine');
+    assert.notStrictEqual(`${encodeUiKey('notice')}_dismissed`, encodeUiKey('notice_dismissed'));
+    assert.notStrictEqual(`${encodeUiKey('box')}_hidden`, encodeUiKey('box_hidden'));
+    assert.notStrictEqual(`${encodeUiKey('n_u')}_dismissed`, encodeUiKey('n_u_dismissed'));
+
+    // Also test in an active surface with both Banner('notice') and Tabs('notice_dismissed')
+    const engine = new A2UIEngine();
+    engine.process({
+      createSurface: {
+        surfaceId: 's_suffix',
+        components: [
+          { id: 'root', component: 'Column', children: ['notice', 'notice_dismissed'] },
+          { id: 'notice', component: 'Banner', title: 'Notice' },
+          { id: 'notice_dismissed', component: 'Tabs', tabs: [{ title: 'T1', child: 't1' }, { title: 'T2', child: 't2' }] },
+          { id: 't1', component: 'Text', text: 'One' },
+          { id: 't2', component: 'Text', text: 'Two' },
+        ],
+      },
+    });
+    const tree = engine.getRenderTree('s_suffix');
+    const bannerUiKey = tree.children[0].uiKey;
+    const tabsUiKey = tree.children[1].uiKey;
+    assert.notStrictEqual(`${bannerUiKey}_dismissed`, tabsUiKey);
+  });
+
+  await check('38. Basic component templates respect resolved visible=false in real WXML DOM', async () => {
+    const prevNextTick = global.wx && global.wx.nextTick;
+    if (!global.wx) global.wx = {};
+    global.wx.nextTick = (fn) => setTimeout(fn, 15);
+    const surfId = simulate.load(SURFACE_PATH, { rootPath: ROOT_MP_PATH });
+    const surf = simulate.render(surfId, { surfaceId: 's_basic_vis' });
+    surf.attach(document.createElement('div'));
+    try {
+      const engine = new A2UIEngine();
+      engine.process({
+        createSurface: {
+          surfaceId: 's_basic_vis',
+          dataModel: { showBox: true },
+          components: [
+            { id: 'root', component: 'Column', children: ['gated'] },
+            { id: 'gated', component: 'Column', visible: { '@path': '/showBox' }, children: ['g_btn'] },
+            { id: 'g_btn', component: 'Button', text: 'Gated' },
+          ],
+        },
+      });
+      surf.instance.setEngine(engine);
+      assert.strictEqual(surf.querySelectorAll('.a2ui-btn').length, 1, 'Gated Basic button renders when visible=true');
+
+      engine.process({ updateDataModel: { surfaceId: 's_basic_vis', path: '/showBox', value: false } });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.strictEqual(surf.querySelectorAll('.a2ui-btn').length, 0, 'Gated Basic button must unmount when ancestor visible=false');
+
+      engine.process({ updateDataModel: { surfaceId: 's_basic_vis', path: '/showBox', value: true } });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.strictEqual(surf.querySelectorAll('.a2ui-btn').length, 1, 'Gated Basic button re-mounts when ancestor visible=true');
+    } finally {
+      surf.detach();
+      if (prevNextTick) global.wx.nextTick = prevNextTick;
+    }
+  });
+
   console.log(`\nSummary: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

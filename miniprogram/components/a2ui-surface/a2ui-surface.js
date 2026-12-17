@@ -1,4 +1,5 @@
 const { A2UIEngine } = require('../../core/engine');
+const { encodeUiKey, escapeUiStateSuffix } = require('../../core/pointer');
 const {
   filterChoiceOptions,
   findNodeById,
@@ -20,7 +21,7 @@ function isSameMessage(m1, m2) {
 
 function getNodeUiKey(node) {
   if (!node || typeof node !== 'object') return 'def';
-  return node.uiKey || String(node.id || 'def').replace(/[^a-zA-Z0-9_]/g, '_');
+  return node.uiKey || encodeUiKey(node.id);
 }
 
 function collectOverlayOpenProps(rootNode, out = new Map()) {
@@ -1083,7 +1084,7 @@ Component({
     _safeKey(id, uikey) {
       if (uikey) return String(uikey);
       if (!id) return 'def';
-      return String(id).replace(/[^a-zA-Z0-9_]/g, '_');
+      return escapeUiStateSuffix(id).replace(/[^a-zA-Z0-9_]/g, '_');
     },
 
     _updateUiStateWithAudioReconcile(stateKey, stateVal) {

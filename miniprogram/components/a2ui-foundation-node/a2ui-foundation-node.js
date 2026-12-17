@@ -1,4 +1,5 @@
 const { a2uiCustomBehavior } = require('../../core/a2ui-custom-behavior');
+const { encodeUiKey } = require('../../core/pointer');
 
 function extractSelectedValues(node) {
   const rawSel = node.selectedValues !== undefined
@@ -216,7 +217,7 @@ Component({
       const uiState = rawUiState || {};
       const uiKey = typeof this._resolveUiKey === 'function'
         ? this._resolveUiKey()
-        : (node.uiKey || String(node.id || 'def').replace(/[^a-zA-Z0-9_]/g, '_'));
+        : (node.uiKey || encodeUiKey(node.id));
       if (comp === 'Banner') {
         const bannerDismissed = this._resolveBannerDismissed(node, uiState, uiKey, false);
         if (bannerDismissed !== this.data.bannerDismissed) {
@@ -251,7 +252,7 @@ Component({
 
       const uiKey = typeof this._resolveUiKey === 'function'
         ? this._resolveUiKey()
-        : (node.uiKey || String(node.id || 'def').replace(/[^a-zA-Z0-9_]/g, '_'));
+        : (node.uiKey || encodeUiKey(node.id));
       const uiState = (this.data && this.data.uiState) || {};
 
       const nextState = {

@@ -18,6 +18,7 @@ function generateTemplate(level, maxLevel = 4) {
 
   return `<!-- ==================== LEVEL ${level} Template ==================== -->
 <template name="tmpl_${level}_node">
+  <block wx:if="{{i && i.visible !== false}}">
   <!-- 1. Column -->
   <view wx:if="{{i.component === 'Column'}}" class="a2ui-column a2ui-align-{{i.align}} a2ui-justify-{{i.justify}}">
     <block wx:for="{{i.children}}" wx:key="id">
@@ -273,6 +274,7 @@ function generateTemplate(level, maxLevel = 4) {
       ${childInvocation}
     </block>
   </view>
+  </block>
 </template>
 `;
 }

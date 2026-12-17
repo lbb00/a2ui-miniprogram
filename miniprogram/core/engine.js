@@ -22,20 +22,11 @@ const {
   openUrl,
   createRendererCapabilities
 } = require('./data-model');
-const { parsePointer, toPointer, getIn, setIn, resolveSegs, toPropertyPath, computeTreePatches } = require('./pointer');
+const { parsePointer, toPointer, getIn, setIn, resolveSegs, toPropertyPath, computeTreePatches, encodeUiKey } = require('./pointer');
 const { hasMarkdown, parseMarkdown } = require('./markdown');
 
 const MAX_DEPTH = 32;
 const MAX_TOTAL_NODES = 5000;
-
-/**
- * Injective, collision-free uiKey encoder safe for WeChat setData property paths.
- */
-function encodeUiKey(id) {
-  return String(id == null ? 'def' : id)
-    .replace(/_(u|filter$|playing$|open$)/g, (_, s) => `_u${s}`)
-    .replace(/[^a-zA-Z0-9_]/g, (ch) => `_u${ch.charCodeAt(0).toString(16)}_`);
-}
 
 /**
  * Standard Basic Catalog Icon glyph map (59 standard icons + legacy aliases)
