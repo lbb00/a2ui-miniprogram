@@ -287,33 +287,43 @@ function isFunctionCall(val) {
 /**
  * Recursively resolves all @path and expressions in object or array (supports scope and circular reference protection)
  */
-function resolveDeep(target, dataModel, scope = null, depth = 0, seen = new WeakSet(), extraCtx = null) {
+function resolveDeep(target, dataModel, scope = null, depth = 0, seen = null, extraCtx = null) {
   if (target == null) return target;
   if (typeof target !== 'object') {
     return resolveValue(target, dataModel, scope, extraCtx);
   }
 
-  // Protection against depth overflow and circular reference crashes (SEC-H2)
-  if (depth > 32 || seen.has(target)) {
+  // Enforce recursion depth limit consistently before binding/function fast paths
+  if (depth > 32) {
     return target;
   }
-  seen.add(target);
+
+  // Active ancestor cycle guard (allows shared DAG siblings across branches while breaking cycles)
+  const visited = seen || new WeakSet();
+  if (visited.has(target)) {
+    return target;
+  }
 
   // In deep resolution, only resolve explicit 1.0 @path or function calls to avoid corrupting business data with 'path' keys
   if (isPathBinding(target, true) || isFunctionCall(target)) {
     return resolveValue(target, dataModel, scope, extraCtx);
   }
 
-  if (Array.isArray(target)) {
-    return target.map((item) => resolveDeep(item, dataModel, scope, depth + 1, seen, extraCtx));
-  }
+  visited.add(target);
+  try {
+    if (Array.isArray(target)) {
+      return target.map((item) => resolveDeep(item, dataModel, scope, depth + 1, visited, extraCtx));
+    }
 
-  const result = {};
-  for (const key of Object.keys(target)) {
-    if (key === '__proto__' || key === 'prototype' || key === 'constructor') continue;
-    result[key] = resolveDeep(target[key], dataModel, scope, depth + 1, seen, extraCtx);
+    const result = {};
+    for (const key of Object.keys(target)) {
+      if (key === '__proto__' || key === 'prototype' || key === 'constructor') continue;
+      result[key] = resolveDeep(target[key], dataModel, scope, depth + 1, visited, extraCtx);
+    }
+    return result;
+  } finally {
+    visited.delete(target);
   }
-  return result;
 }
 
 /**

@@ -42,6 +42,14 @@ function collectOverlayOpenProps(rootNode, out = new Map()) {
 function syncOverlayUiStateFromTrees(instance, oldTree, newTree, updates) {
   const uiState = (instance && instance.data && instance.data.uiState) || null;
   if (!uiState || !newTree) return uiState;
+  let hasTrackedOverlay = false;
+  for (const k in uiState) {
+    if (Object.prototype.hasOwnProperty.call(uiState, k) && k.endsWith('_open')) {
+      hasTrackedOverlay = true;
+      break;
+    }
+  }
+  if (!hasTrackedOverlay) return uiState;
   const newOverlays = collectOverlayOpenProps(newTree);
   if (newOverlays.size === 0) return uiState;
   const oldOverlays = collectOverlayOpenProps(oldTree);
@@ -202,8 +210,7 @@ Component({
           if (this.data.messages && this.data.messages.length > 0) {
             this._processMessages(this.data.messages);
           } else if (this.engine) {
-            const tree = this.engine.getRenderTree(newVal);
-            this._applyTreeUpdate(this.data.localRenderTree, tree, newVal);
+            this._applyLiveTree(this.engine, newVal, this._sessionEpoch || 0, this._renderGen || 0);
           }
         }
       },
@@ -358,7 +365,15 @@ Component({
         });
         if (typeof unsubErr === 'function') unsubs.push(unsubErr);
       }
-      if (typeof engineInstance.subscribe === 'function') {
+      if (typeof engineInstance.subscribeInvalidation === 'function') {
+        const unsubInv = engineInstance.subscribeInvalidation((sId) => {
+          if (this._isUnmounted || attachedEngineGen !== (this._engineGen || 0)) return;
+          if ((sId === this.data.surfaceId || !this.data.surfaceId) && !this._isHandlingInput) {
+            this._scheduleSurfaceRefresh(sId || this.data.surfaceId, engineInstance, this._sessionEpoch || 0);
+          }
+        });
+        if (typeof unsubInv === 'function') unsubs.push(unsubInv);
+      } else if (typeof engineInstance.subscribe === 'function') {
         const unsubTree = engineInstance.subscribe((sId, _newTree) => {
           if (this._isUnmounted || attachedEngineGen !== (this._engineGen || 0)) return;
           if ((sId === this.data.surfaceId || !this.data.surfaceId) && !this._isHandlingInput) {
@@ -368,6 +383,41 @@ Component({
         if (typeof unsubTree === 'function') unsubs.push(unsubTree);
       }
       this._engineUnsubs = unsubs;
+    },
+
+    _applyLiveTree(expectedEngine, sid, expectedEpoch, expectedGen, applyOptions = {}) {
+      if (this._isUnmounted || !expectedEngine || !sid) return;
+      const surfaceObj = expectedEngine.surfaces && expectedEngine.surfaces.get(sid);
+      const startVersion = surfaceObj ? (surfaceObj.mutationVersion || 0) : null;
+      let liveTree = null;
+      try {
+        liveTree = expectedEngine.getRenderTree(sid);
+      } catch (err) {
+        const isCurrent = !this._isUnmounted
+          && expectedEpoch === (this._sessionEpoch || 0)
+          && expectedGen === (this._renderGen || 0)
+          && (this.engine || this.internalEngine) === expectedEngine;
+        if (isCurrent) {
+          if (typeof expectedEngine._reportRenderError === 'function') {
+            expectedEngine._reportRenderError(sid, err, startVersion);
+          } else if (typeof expectedEngine.emitError === 'function') {
+            expectedEngine.emitError(sid, 'EXECUTION_ERROR', '/', err && err.message ? err.message : String(err));
+          }
+        }
+        return;
+      }
+      if (
+        this._isUnmounted ||
+        this._isHandlingInput ||
+        expectedEpoch !== (this._sessionEpoch || 0) ||
+        expectedGen !== (this._renderGen || 0) ||
+        (this.engine || this.internalEngine) !== expectedEngine
+      ) {
+        return;
+      }
+      const prevTree = applyOptions.resetOldTree ? null : this.data.localRenderTree;
+      if (applyOptions.skipIfNull && !liveTree) return;
+      this._applyTreeUpdate(prevTree, liveTree, sid, applyOptions.updateOptions || {});
     },
 
     _scheduleSurfaceRefresh(targetSurfaceId, expectedEngine, expectedEpoch) {
@@ -380,8 +430,7 @@ Component({
         if (!currentEngine || currentEngine !== expectedEngine) return;
         const sid = this.data.surfaceId || targetSurfaceId;
         if (!sid) return;
-        const liveTree = currentEngine.getRenderTree(sid);
-        this._applyTreeUpdate(this.data.localRenderTree, liveTree, sid);
+        this._applyLiveTree(expectedEngine, sid, expectedEpoch, scheduledGen);
       });
     },
 
@@ -527,8 +576,7 @@ Component({
       if (this.engine) {
         this._attachEngine(this.engine);
         if (this.data.surfaceId) {
-          const tree = this.engine.getRenderTree(this.data.surfaceId);
-          this._applyTreeUpdate(this.data.localRenderTree, tree, this.data.surfaceId);
+          this._applyLiveTree(this.engine, this.data.surfaceId, this._sessionEpoch || 0, this._renderGen || 0);
         }
       } else {
         bumpSessionEpoch(this);
@@ -580,10 +628,11 @@ Component({
       this.clear(true);
       // Fetch latest tree for surfaceId if engine is injected
       if (this.engine && this.data.surfaceId) {
-        const tree = this.engine.getRenderTree(this.data.surfaceId);
-        if (tree) {
-          this._applyTreeUpdate(null, tree, this.data.surfaceId, { forceValueUpdate: true });
-        }
+        this._applyLiveTree(this.engine, this.data.surfaceId, this._sessionEpoch || 0, this._renderGen || 0, {
+          resetOldTree: true,
+          skipIfNull: true,
+          updateOptions: { forceValueUpdate: true },
+        });
       }
     },
 
@@ -1047,28 +1096,44 @@ Component({
         }
         this._renderGen = (this._renderGen || 0) + 1;
         cancelPendingFrameRender(this);
-        const newTree = engine.getRenderTree(surfaceId);
-
-        const audioUiResets = {};
-        if (newTree) {
-          const syncedUiState = syncOverlayUiStateFromTrees(this, oldTree, newTree, audioUiResets);
-          reconcileAudioContexts(this, newTree, audioUiResets, syncedUiState);
-        } else {
-          destroyAudioContexts(this, audioUiResets);
+        const startVersion = engine.surfaces && engine.surfaces.get(surfaceId)
+          ? (engine.surfaces.get(surfaceId).mutationVersion || 0)
+          : null;
+        let newTree = null;
+        let renderFailed = false;
+        try {
+          newTree = engine.getRenderTree(surfaceId);
+        } catch (err) {
+          renderFailed = true;
+          if (typeof engine._reportRenderError === 'function') {
+            engine._reportRenderError(surfaceId, err, startVersion);
+          } else if (typeof engine.emitError === 'function') {
+            engine.emitError(surfaceId, 'EXECUTION_ERROR', '/', err && err.message ? err.message : String(err));
+          }
         }
 
-        // Targeted differential refresh: compute patches to prevent cursor jumping on controlled inputs (CR-M2)
-        if (oldTree && newTree && typeof engine.computeTreePatches === 'function') {
-          const patches = engine.computeTreePatches(oldTree, newTree, 'localRenderTree', {
-            activeComponentId: this._currentActiveInputId,
-          });
-          Object.assign(patches, audioUiResets);
-          if (Object.keys(patches).length > 0) {
-            this.setData(patches);
+        if (!renderFailed) {
+          const audioUiResets = {};
+          if (newTree) {
+            const syncedUiState = syncOverlayUiStateFromTrees(this, oldTree, newTree, audioUiResets);
+            reconcileAudioContexts(this, newTree, audioUiResets, syncedUiState);
+          } else {
+            destroyAudioContexts(this, audioUiResets);
           }
-          this.data.localRenderTree = newTree;
-        } else {
-          this.setData(Object.assign({ localRenderTree: newTree || null }, audioUiResets));
+
+          // Targeted differential refresh: compute patches to prevent cursor jumping on controlled inputs (CR-M2)
+          if (oldTree && newTree && typeof engine.computeTreePatches === 'function') {
+            const patches = engine.computeTreePatches(oldTree, newTree, 'localRenderTree', {
+              activeComponentId: this._currentActiveInputId,
+            });
+            Object.assign(patches, audioUiResets);
+            if (Object.keys(patches).length > 0) {
+              this.setData(patches);
+            }
+            this.data.localRenderTree = newTree;
+          } else {
+            this.setData(Object.assign({ localRenderTree: newTree || null }, audioUiResets));
+          }
         }
       }
 
