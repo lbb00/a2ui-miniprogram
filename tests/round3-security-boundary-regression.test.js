@@ -858,6 +858,205 @@ async function run() {
     assert.strictEqual(json.usingComponents['custom-dispatcher'], './custom-dispatcher');
   });
 
+  await check('30. Validation cache key separates /a~1b from /a/b scope paths', () => {
+    const engine = new A2UIEngine();
+    registerFoundationCatalog(engine);
+    engine.process({
+      createSurface: {
+        surfaceId: 's_scope_key',
+        dataModel: {
+          'a/b': [{ valid: true }],
+          a: { b: [{ valid: false }] },
+        },
+        components: [
+          { id: 'root', component: 'Column', children: ['list1', 'list2'] },
+          { id: 'list1', component: 'List', children: { componentId: 'item_tpl', '@path': '/a~1b' } },
+          { id: 'list2', component: 'List', children: { componentId: 'item_tpl', '@path': '/a/b' } },
+          { id: 'item_tpl', component: 'Row', children: ['item_field', 'btn_tpl'] },
+          {
+            id: 'item_field',
+            component: 'TextField',
+            label: 'Item',
+            '@checks': [{ condition: { '@path': 'valid' }, message: 'Invalid' }],
+          },
+          {
+            id: 'btn_tpl',
+            component: 'Button',
+            text: 'Save',
+            '@checks': [{ condition: { '@call': 'areComponentsValid', args: { componentIds: ['item_field'] } }, message: 'Fix item' }],
+          },
+        ],
+      },
+    });
+    const tree = engine.getRenderTree('s_scope_key');
+    const btn1 = tree.children[0].children[0].children[1];
+    const btn2 = tree.children[1].children[0].children[1];
+    assert.ok(!btn1.disabled, 'First scope (/a~1b/0) has valid=true so button stays enabled');
+    assert.strictEqual(btn2.disabled, true, 'Second scope (/a/b/0) has valid=false so button must be disabled');
+  });
+
+  await check('31. strictCatalog ignores quoted parenthesized words inside ${...} expressions', () => {
+    const engine = new A2UIEngine({ strictCatalog: true });
+    engine.addCatalog('cat_quote', {
+      protocolVersion: '1.0',
+      functions: [{ name: 'rpcWithArgs', allowedCallers: ['agent'] }],
+    });
+    engine.registerRendererFunction('rpcWithArgs', (args) => args);
+    engine.process({
+      version: '1.0',
+      createSurface: { surfaceId: 's_quote', catalogId: 'cat_quote' },
+    });
+
+    const okResp = engine.callRendererFunction({
+      surfaceId: 's_quote',
+      functionCallId: 'fc_quote_ok',
+      callFunction: {
+        '@call': 'rpcWithArgs',
+        args: {
+          doubleQ: '${formatString(value: "Total (USD)")}',
+          singleQ: "${formatString(value: 'Price (EUR)')}",
+          escapedQ: '${formatString(value: "Say \\"hi()\\"")}',
+        },
+      },
+    });
+    assert.ok(okResp && okResp.rendererFunctionResponse, 'Expected rendererFunctionResponse');
+    assert.strictEqual(okResp.rendererFunctionResponse.error, undefined, `Unexpected error: ${JSON.stringify(okResp.rendererFunctionResponse.error)}`);
+    assert.deepStrictEqual(okResp.rendererFunctionResponse.value, {
+      doubleQ: 'Total (USD)',
+      singleQ: 'Price (EUR)',
+      escapedQ: 'Say "hi()"',
+    });
+
+    const blockedResp = engine.callRendererFunction({
+      surfaceId: 's_quote',
+      functionCallId: 'fc_quote_bad',
+      callFunction: {
+        '@call': 'rpcWithArgs',
+        args: {
+          bad: '${formatString(value: evilFn(x: "Total (USD)"))}',
+        },
+      },
+    });
+    assert.strictEqual(blockedResp.rendererFunctionResponse.error.code, ErrorCodes.INVALID_FUNCTION_CALL);
+  });
+
+  await check('32. Stale async renderer RPC settling after clear() does not poison new session calls', async () => {
+    const engine = new A2UIEngine();
+    let resolveOld;
+    let resolveNew;
+    let phase = 'old';
+    const outbounds = [];
+    engine.addOutboundListener((m) => outbounds.push(m));
+    engine.registerRendererFunction('asyncProbe', () => new Promise((resolve) => {
+      if (phase === 'old') resolveOld = resolve;
+      else resolveNew = resolve;
+    }));
+
+    engine.process({ createSurface: { surfaceId: 's_epoch' } });
+    const oldPromise = engine.callRendererFunction({
+      surfaceId: 's_epoch',
+      functionCallId: 'fc_shared',
+      callFunction: { '@call': 'asyncProbe' },
+    });
+
+    // Simulate session reset before the old async handler settles
+    engine.clear();
+    phase = 'new';
+    engine.process({ createSurface: { surfaceId: 's_epoch_2' } });
+    const newPromise = engine.callRendererFunction({
+      surfaceId: 's_epoch_2',
+      functionCallId: 'fc_shared',
+      callFunction: { '@call': 'asyncProbe' },
+    });
+
+    // Settle the stale call while the new call with the same ID is still in flight
+    resolveOld('stale_val');
+    assert.strictEqual(await oldPromise, null);
+    assert.strictEqual(engine.inFlightFunctionCalls.has('fc_shared'), true, 'Stale settlement must not remove new session in-flight ID');
+    assert.strictEqual(engine.executedFunctionCalls.has('fc_shared'), false, 'Stale settlement must not mark new session call executed');
+    assert.strictEqual(outbounds.length, 0);
+
+    // Duplicate dispatch of the active call ID must still be suppressed while in flight
+    const dup = engine.callRendererFunction({
+      surfaceId: 's_epoch_2',
+      functionCallId: 'fc_shared',
+      callFunction: { '@call': 'asyncProbe' },
+    });
+    assert.strictEqual(dup, null);
+
+    resolveNew('fresh_val');
+    const freshResp = await newPromise;
+    assert.strictEqual(freshResp.rendererFunctionResponse.value, 'fresh_val');
+    assert.strictEqual(outbounds.length, 1);
+
+    // Also verify a stale call settling after clear() before a reused ID starts does not pre-populate executedFunctionCalls
+    let resolveOrphan;
+    engine.registerRendererFunction('orphanProbe', (args) => args.tag === 'first'
+      ? new Promise((r) => { resolveOrphan = r; })
+      : 'second_ok');
+    const orphanPromise = engine.callRendererFunction({
+      surfaceId: 's_epoch_2',
+      functionCallId: 'fc_reuse_after_settle',
+      callFunction: { '@call': 'orphanProbe', args: { tag: 'first' } },
+    });
+    engine.clear();
+    resolveOrphan('orphan_val');
+    await orphanPromise;
+    assert.strictEqual(engine.executedFunctionCalls.has('fc_reuse_after_settle'), false);
+    const reuseResp = engine.callRendererFunction({
+      functionCallId: 'fc_reuse_after_settle',
+      callFunction: { '@call': 'orphanProbe', args: { tag: 'second' } },
+    });
+    assert.strictEqual(reuseResp.rendererFunctionResponse.value, 'second_ok');
+  });
+
+  await check('33. strictCatalog recognizes built-in Basic Catalog on surfaces and components', () => {
+    const strictEngine = new A2UIEngine({ strictCatalog: true });
+    const errors = [];
+    strictEngine.onError((e) => errors.push(e));
+
+    const scaffold = JSON.parse(fs.readFileSync(
+      path.resolve(__dirname, '../fixtures/v1-conformance/examples/scaffold-simple-text.json'),
+      'utf8'
+    ));
+    strictEngine.process(scaffold.messages);
+    assert.strictEqual(errors.length, 0, `Expected 0 errors on Basic Catalog scaffold, got: ${JSON.stringify(errors)}`);
+    const tree = strictEngine.getRenderTree('gallery-simple-text');
+    assert.ok(tree && tree.component === 'Text', 'Basic Catalog scaffold must render under strictCatalog: true');
+
+    // Explicit Basic Catalog on component-level @catalogId is accepted for Basic components, rejected for unknown components
+    strictEngine.process({
+      version: '1.0',
+      updateComponents: {
+        surfaceId: 'gallery-simple-text',
+        components: [
+          {
+            id: 'root',
+            component: 'Column',
+            '@catalogId': 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json',
+            children: ['bad_comp'],
+          },
+          {
+            id: 'bad_comp',
+            component: 'NotARealComponent',
+            '@catalogId': 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json',
+          },
+        ],
+      },
+    });
+    assert.ok(errors.some((e) => e.error && e.error.code === ErrorCodes.UNKNOWN_COMPONENT));
+    const updatedTree = strictEngine.getRenderTree('gallery-simple-text');
+    assert.strictEqual(updatedTree.component, 'Column');
+    assert.strictEqual(updatedTree.children.length, 0);
+
+    // Explicit addCatalog for Basic Catalog remains callable on a strictCatalog engine
+    strictEngine.addCatalog('https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json', {
+      protocolVersion: '1.0',
+      components: ['Text', 'Column'],
+    });
+    assert.ok(strictEngine.catalogs.has('https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json'));
+  });
+
   console.log(`\nSummary: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

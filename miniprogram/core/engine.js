@@ -7,6 +7,7 @@
 const {
   A2UI_VERSION,
   A2UI_MIME_TYPE,
+  DEFAULT_CATALOG_ID,
   isPathBinding,
   resolveValue,
   resolveDeep,
@@ -176,14 +177,52 @@ function parseDateTimeParts(rawStr) {
 }
 
 /**
- * Extracts function names referenced inside template interpolation strings (${...} and fn(...))
+ * Extracts function names referenced inside template interpolation expressions, ignoring quoted literals.
  */
 function extractExprFunctions(str, out) {
-  const fnCallRe = /([@a-zA-Z0-9_]+)\s*\(/g;
-  let match;
-  while ((match = fnCallRe.exec(str)) !== null) {
-    const rawName = match[1];
-    out.add(rawName.startsWith('@') ? rawName.slice(1) : rawName);
+  let inQuote = null;
+  let i = 0;
+  while (i < str.length) {
+    const ch = str[i];
+    if (inQuote) {
+      if (ch === inQuote) {
+        let bsCount = 0;
+        let j = i - 1;
+        while (j >= 0 && str[j] === '\\') {
+          bsCount++;
+          j--;
+        }
+        if (bsCount % 2 === 0) {
+          inQuote = null;
+        }
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      i++;
+      continue;
+    }
+    if (/[@a-zA-Z0-9_]/.test(ch)) {
+      let end = i + 1;
+      while (end < str.length && /[@a-zA-Z0-9_]/.test(str[end])) {
+        end++;
+      }
+      const rawName = str.slice(i, end);
+      let ws = end;
+      while (ws < str.length && /\s/.test(str[ws])) {
+        ws++;
+      }
+      if (ws < str.length && str[ws] === '(') {
+        out.add(rawName.startsWith('@') ? rawName.slice(1) : rawName);
+        i = ws + 1;
+        continue;
+      }
+      i = end;
+      continue;
+    }
+    i++;
   }
 }
 
@@ -655,7 +694,10 @@ class A2UIEngine {
           cache: new Map(),
           depth: 0,
         };
-    const visitKey = `${comp.id}@${scope && Array.isArray(scope.base) ? scope.base.join('/') : ''}`;
+    const visitKey = JSON.stringify([
+      comp.id,
+      scope && Array.isArray(scope.base) ? scope.base.map(String) : null,
+    ]);
     if (checkState.cache.has(visitKey)) {
       return checkState.cache.get(visitKey);
     }
@@ -776,7 +818,8 @@ class A2UIEngine {
       let rejectedByStrict = false;
       if (this.strictCatalog && compCatalogId) {
         const cat = this.catalogs.get(compCatalogId);
-        if (!cat || (surface.protocolVersion && cat.protocolVersion && surface.protocolVersion !== cat.protocolVersion)) {
+        const builtinBasic = !cat && this._isBuiltinBasicCatalog(compCatalogId, surface.protocolVersion);
+        if (!builtinBasic && (!cat || (surface.protocolVersion && cat.protocolVersion && surface.protocolVersion !== cat.protocolVersion))) {
           this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, `/components/${comp.id}/@catalogId`, `CatalogError: Incompatible or unknown catalog '${compCatalogId}'`);
           rejectedByStrict = true;
         }
@@ -799,6 +842,13 @@ class A2UIEngine {
         surface.rootId = 'root';
       }
     });
+  }
+
+  _isBuiltinBasicCatalog(catalogId, protocolVersion = undefined) {
+    return (
+      catalogId === DEFAULT_CATALOG_ID &&
+      (!protocolVersion || protocolVersion === '1.0')
+    );
   }
 
   /**
@@ -1348,13 +1398,17 @@ class A2UIEngine {
     }
     this.inFlightFunctionCalls.add(functionCallId);
 
+    const epoch = this._rendererCallEpoch;
+    const isSameEpoch = () => !this._isDestroyed && this._rendererCallEpoch === epoch;
     const recordCompletedCall = () => {
+      if (!isSameEpoch()) return false;
       this.inFlightFunctionCalls.delete(functionCallId);
       this.executedFunctionCalls.add(functionCallId);
       if (this.executedFunctionCalls.size > 1000) {
         const first = this.executedFunctionCalls.values().next().value;
         this.executedFunctionCalls.delete(first);
       }
+      return true;
     };
 
     if (!callFunction || typeof callFunction !== 'object') {
@@ -1424,9 +1478,7 @@ class A2UIEngine {
       return errResp;
     }
 
-    const epoch = this._rendererCallEpoch;
-    const isCurrent = () => !this._isDestroyed && this._rendererCallEpoch === epoch &&
-      (!surfaceId || this.surfaces.get(surfaceId) === surface);
+    const isCurrent = () => isSameEpoch() && (!surfaceId || this.surfaces.get(surfaceId) === surface);
     const catalogHandler = topAuth.ownerCatalog
       ? lookupCatalogHandler(topAuth.ownerCatalog, topAuth.normalizedName, fnName)
       : null;
@@ -1444,8 +1496,7 @@ class A2UIEngine {
     }
 
     const finishCall = (isError, payload) => {
-      recordCompletedCall();
-      if (!isCurrent()) return null;
+      if (!recordCompletedCall() || !isCurrent()) return null;
       const msg = isError
         ? this.createRendererFunctionErrorResponse(functionCallId, payload)
         : this.createRendererFunctionResponse(functionCallId, payload);
@@ -1635,13 +1686,18 @@ class A2UIEngine {
           console.warn('[A2UI] createSurface.theme is deprecated; prefer catalog-level styling tokens.');
         }
 
-        if (this.strictCatalog && catalogId && !this.catalogs.has(catalogId)) {
+        if (
+          this.strictCatalog &&
+          catalogId &&
+          !this.catalogs.has(catalogId) &&
+          !this._isBuiltinBasicCatalog(catalogId, effectiveProtocolVersion)
+        ) {
           this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, '/createSurface/catalogId', `CatalogError: Unknown catalog '${catalogId}'`);
           return null;
         }
         if (this.strictCatalog && Array.isArray(rawCatalogIds)) {
           for (const cid of rawCatalogIds) {
-            if (cid && !this.catalogs.has(cid)) {
+            if (cid && !this.catalogs.has(cid) && !this._isBuiltinBasicCatalog(cid, effectiveProtocolVersion)) {
               this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, '/createSurface/catalogIds', `CatalogError: Unknown catalog '${cid}'`);
               return null;
             }

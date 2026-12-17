@@ -1339,6 +1339,7 @@ module.exports = {
   lookupCatalogHandler,
   BUILTIN_BASIC_FUNCTIONS,
   BUILTIN_RENDERER_FUNCTIONS,
+  DEFAULT_CATALOG_ID,
   isSafeRegex,
   executePluralize,
   openUrl,
