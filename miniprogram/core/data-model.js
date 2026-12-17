@@ -50,15 +50,224 @@ function getValueByPath(dataModel, path, scope = null) {
   return getIn(dataModel, segments);
 }
 
+const FORBIDDEN_ARG_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const BUILTIN_BASIC_FUNCTIONS = new Set([
+  'formatCurrency', 'formatNumber', 'formatDate', 'formatString', 'pluralize',
+  'required', 'email', 'length', 'numeric', 'regex', 'and', 'or', 'not', 'openUrl',
+]);
+const BUILTIN_RENDERER_FUNCTIONS = new Set([
+  'getSystemInfo', 'setClipboard', 'getClipboard', 'vibrate', 'hapticFeedback',
+  'setStorage', 'getStorage', 'openUrl',
+]);
+const STRICT_USER_ACTIVATION_FUNCTIONS = new Set([
+  'openUrl', 'setValue', 'toggleValue', 'adjustValue',
+]);
+
+function isAllowedCaller(allowedList, caller) {
+  if (!Array.isArray(allowedList)) return true;
+  if (allowedList.includes('any') || allowedList.includes('*')) return true;
+  if (allowedList.includes('rendererOnly')) return caller === 'renderer';
+  return allowedList.includes(caller);
+}
+
+function catalogDeclaresFunction(cat, normalizedName, rawName) {
+  if (!cat) return false;
+  if (cat.functionHandlers instanceof Map) {
+    if (cat.functionHandlers.has(normalizedName) || cat.functionHandlers.has(rawName)) return true;
+  } else if (cat.functionHandlers && typeof cat.functionHandlers === 'object') {
+    if (Object.prototype.hasOwnProperty.call(cat.functionHandlers, normalizedName)
+      || Object.prototype.hasOwnProperty.call(cat.functionHandlers, rawName)) {
+      return true;
+    }
+  }
+  if (cat.functionMeta instanceof Map && (cat.functionMeta.has(normalizedName) || cat.functionMeta.has(rawName))) {
+    return true;
+  }
+  if (cat.functions instanceof Set && (cat.functions.has(normalizedName) || cat.functions.has(rawName))) {
+    return true;
+  }
+  return false;
+}
+
+function lookupCatalogHandler(cat, normalizedName, rawName) {
+  if (!cat || !cat.functionHandlers) return null;
+  if (cat.functionHandlers instanceof Map) {
+    return cat.functionHandlers.get(normalizedName) || cat.functionHandlers.get(rawName) || null;
+  }
+  if (Object.prototype.hasOwnProperty.call(cat.functionHandlers, normalizedName)) {
+    return cat.functionHandlers[normalizedName];
+  }
+  if (Object.prototype.hasOwnProperty.call(cat.functionHandlers, rawName)) {
+    return cat.functionHandlers[rawName];
+  }
+  return null;
+}
+
+function resolveAndAuthorizeFunction(funcName, extraCtx) {
+  const normalizedName = typeof funcName === 'string' && funcName.startsWith('@')
+    ? funcName.slice(1)
+    : funcName;
+
+  if (!extraCtx || typeof extraCtx !== 'object') {
+    if (normalizedName === 'setValue' || normalizedName === 'toggleValue' || normalizedName === 'adjustValue') {
+      return { allowed: false, normalizedName, reason: `Function '${normalizedName}' requires user activation`, ownerCatalog: null };
+    }
+    return { allowed: true, normalizedName, ownerCatalog: null };
+  }
+
+  const caller = extraCtx.caller || 'renderer';
+  const allowUserActivation = Boolean(extraCtx.allowUserActivation);
+  const strictCatalog = Boolean(extraCtx.strictCatalog);
+  const explicitCid = extraCtx.catalogId;
+  const hasExplicitCallCatalog = Boolean(extraCtx.explicitCallCatalogId);
+  const surfaceVersion = extraCtx.surfaceProtocolVersion;
+  const catalogs = extraCtx.catalogs instanceof Map ? extraCtx.catalogs : null;
+
+  const isCatalogVersionCompatible = (cat) => (
+    !cat || !cat.protocolVersion || !surfaceVersion || cat.protocolVersion === surfaceVersion
+  );
+
+  let ownerCatalog = null;
+  if (catalogs && explicitCid) {
+    const expCat = catalogs.get(explicitCid);
+    if (strictCatalog && !expCat && explicitCid !== DEFAULT_CATALOG_ID) {
+      return {
+        allowed: false,
+        normalizedName,
+        ownerCatalog: null,
+        reason: `CatalogError: Unknown catalog '${explicitCid}'`,
+      };
+    }
+    if (strictCatalog && expCat && !isCatalogVersionCompatible(expCat)) {
+      return {
+        allowed: false,
+        normalizedName,
+        ownerCatalog: expCat,
+        reason: `CatalogError: Incompatible catalog version '${expCat.protocolVersion}' for catalog '${explicitCid}'`,
+      };
+    }
+    if (expCat && catalogDeclaresFunction(expCat, normalizedName, funcName)) {
+      ownerCatalog = expCat;
+    } else if (strictCatalog && hasExplicitCallCatalog && !BUILTIN_BASIC_FUNCTIONS.has(normalizedName)) {
+      return {
+        allowed: false,
+        normalizedName,
+        ownerCatalog: expCat || null,
+        reason: `Function '${normalizedName}' is not declared in catalog '${explicitCid}'`,
+      };
+    }
+  }
+
+  if (!ownerCatalog && catalogs && !(hasExplicitCallCatalog && strictCatalog) && extraCtx.surfaceCatalogIds) {
+    for (const cid of extraCtx.surfaceCatalogIds) {
+      if (cid === explicitCid) continue;
+      const cat = catalogs.get(cid);
+      if (!cat) continue;
+      if (strictCatalog && !isCatalogVersionCompatible(cat)) continue;
+      if (catalogDeclaresFunction(cat, normalizedName, funcName)) {
+        ownerCatalog = cat;
+        break;
+      }
+    }
+  }
+
+  if ((normalizedName === 'setValue' || normalizedName === 'toggleValue' || normalizedName === 'adjustValue') && !allowUserActivation) {
+    return { allowed: false, normalizedName, ownerCatalog, reason: `Function '${normalizedName}' requires user activation` };
+  }
+  if (strictCatalog && STRICT_USER_ACTIVATION_FUNCTIONS.has(normalizedName) && !allowUserActivation) {
+    return { allowed: false, normalizedName, ownerCatalog, reason: `Function '${normalizedName}' requires user activation` };
+  }
+
+  if (ownerCatalog) {
+    const enforceCatalog = strictCatalog || Boolean(ownerCatalog.strict);
+    if (enforceCatalog) {
+      if (!isAllowedCaller(ownerCatalog.allowedCallers, caller)) {
+        return {
+          allowed: false,
+          normalizedName,
+          ownerCatalog,
+          reason: `Catalog '${ownerCatalog.catalogId}' does not allow caller '${caller}'`,
+        };
+      }
+      if (ownerCatalog.requiresUserActivation && !allowUserActivation) {
+        return {
+          allowed: false,
+          normalizedName,
+          ownerCatalog,
+          reason: `Catalog '${ownerCatalog.catalogId}' requires user activation for '${normalizedName}'`,
+        };
+      }
+    }
+    const meta = ownerCatalog.functionMeta instanceof Map
+      ? (ownerCatalog.functionMeta.get(normalizedName) || ownerCatalog.functionMeta.get(funcName))
+      : null;
+    if (meta) {
+      if (meta.allowedCallers && !isAllowedCaller(meta.allowedCallers, caller)) {
+        return {
+          allowed: false,
+          normalizedName,
+          ownerCatalog,
+          reason: `Function '${normalizedName}' in catalog '${ownerCatalog.catalogId}' is not callable by '${caller}'`,
+        };
+      }
+      if (meta.requiresUserActivation && !allowUserActivation) {
+        return {
+          allowed: false,
+          normalizedName,
+          ownerCatalog,
+          reason: `Function '${normalizedName}' in catalog '${ownerCatalog.catalogId}' requires user activation`,
+        };
+      }
+    }
+  } else if (strictCatalog && caller === 'agent') {
+    const explicitSet = extraCtx.explicitSurfaceCatalogIds !== undefined
+      ? extraCtx.explicitSurfaceCatalogIds
+      : extraCtx.surfaceCatalogIds;
+    const hasCustomSurfaceCatalog = Boolean(
+      (explicitCid && explicitCid !== DEFAULT_CATALOG_ID && catalogs && catalogs.has(explicitCid)) ||
+      (explicitSet && Array.from(explicitSet).some((cid) => cid && cid !== DEFAULT_CATALOG_ID && catalogs && catalogs.has(cid)))
+    );
+    if (hasCustomSurfaceCatalog && !BUILTIN_RENDERER_FUNCTIONS.has(normalizedName) && !BUILTIN_BASIC_FUNCTIONS.has(normalizedName)) {
+      return {
+        allowed: false,
+        normalizedName,
+        ownerCatalog: null,
+        reason: `Function '${normalizedName}' is not declared in active surface catalog`,
+      };
+    }
+  }
+
+  return { allowed: true, normalizedName, ownerCatalog };
+}
+
+function buildSafeArgsObject(args, dataModel, scope, extraCtx, resolveValues = true) {
+  const safeArgs = {};
+  if (!args || typeof args !== 'object') return safeArgs;
+  for (const k of Object.keys(args)) {
+    if (FORBIDDEN_ARG_KEYS.has(k)) continue;
+    const rawVal = args[k];
+    const resolvedVal = resolveValues
+      ? resolveDeep(rawVal, dataModel, scope, 0, new WeakSet(), extraCtx)
+      : rawVal;
+    Object.defineProperty(safeArgs, k, {
+      value: resolvedVal,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return safeArgs;
+}
+
 /**
  * Checks if value is an A2UI path pointer binding object (1.0 @path or 0.9 single-key path)
  * @param {any} val - Value to check
  * @param {boolean} [strict=false] - If true, only matches explicit 1.0 @path (safe for resolveDeep)
  */
 function isPathBinding(val, strict = false) {
-  if (!val || typeof val !== 'object') return false;
-  if ('@path' in val) return true;
-  if (!strict && 'path' in val && Object.keys(val).length === 1) return true;
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  if ('@path' in val) return typeof val['@path'] === 'string';
+  if (!strict && 'path' in val && Object.keys(val).length === 1) return typeof val.path === 'string';
   return false;
 }
 
@@ -66,7 +275,7 @@ function isPathBinding(val, strict = false) {
  * Checks if value is an A2UI function call binding object (1.0 @call or 0.9 call)
  */
 function isFunctionCall(val) {
-  if (!val || typeof val !== 'object') return false;
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
   if (typeof val['@call'] === 'string') return true;
   if (typeof val.call === 'string') {
     const keys = Object.keys(val);
@@ -78,10 +287,10 @@ function isFunctionCall(val) {
 /**
  * Recursively resolves all @path and expressions in object or array (supports scope and circular reference protection)
  */
-function resolveDeep(target, dataModel, scope = null, depth = 0, seen = new WeakSet()) {
+function resolveDeep(target, dataModel, scope = null, depth = 0, seen = new WeakSet(), extraCtx = null) {
   if (target == null) return target;
   if (typeof target !== 'object') {
-    return resolveValue(target, dataModel, scope);
+    return resolveValue(target, dataModel, scope, extraCtx);
   }
 
   // Protection against depth overflow and circular reference crashes (SEC-H2)
@@ -92,19 +301,41 @@ function resolveDeep(target, dataModel, scope = null, depth = 0, seen = new Weak
 
   // In deep resolution, only resolve explicit 1.0 @path or function calls to avoid corrupting business data with 'path' keys
   if (isPathBinding(target, true) || isFunctionCall(target)) {
-    return resolveValue(target, dataModel, scope);
+    return resolveValue(target, dataModel, scope, extraCtx);
   }
 
   if (Array.isArray(target)) {
-    return target.map((item) => resolveDeep(item, dataModel, scope, depth + 1, seen));
+    return target.map((item) => resolveDeep(item, dataModel, scope, depth + 1, seen, extraCtx));
   }
 
   const result = {};
   for (const key of Object.keys(target)) {
     if (key === '__proto__' || key === 'prototype' || key === 'constructor') continue;
-    result[key] = resolveDeep(target[key], dataModel, scope, depth + 1, seen);
+    result[key] = resolveDeep(target[key], dataModel, scope, depth + 1, seen, extraCtx);
   }
   return result;
+}
+
+/**
+ * Coerces a resolved value to string when a property expects DynamicString.
+ * Converts non-null booleans and numbers via String(), plain objects/arrays via compact JSON.stringify(),
+ * and leaves null, undefined, and strings untouched.
+ */
+function coerceDynamicString(val) {
+  if (val === null || val === undefined || typeof val === 'string') {
+    return val;
+  }
+  if (typeof val === 'boolean' || typeof val === 'number') {
+    return String(val);
+  }
+  if (typeof val === 'object') {
+    try {
+      return JSON.stringify(val);
+    } catch (_) {
+      return String(val);
+    }
+  }
+  return String(val);
 }
 
 /**
@@ -149,9 +380,111 @@ function findCloseBrace(str, startPos) {
 }
 
 /**
+ * Extracts function names referenced inside a ${...} expression while ignoring quoted string literals.
+ */
+function extractExprFunctionNames(str, out = new Set()) {
+  if (typeof str !== 'string' || !str) return out;
+  let inQuote = null;
+  let i = 0;
+  while (i < str.length) {
+    const ch = str[i];
+    if (inQuote) {
+      if (ch === inQuote) {
+        let bsCount = 0;
+        let j = i - 1;
+        while (j >= 0 && str[j] === '\\') {
+          bsCount++;
+          j--;
+        }
+        if (bsCount % 2 === 0) {
+          inQuote = null;
+        }
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      i++;
+      continue;
+    }
+    if (/[@a-zA-Z0-9_]/.test(ch)) {
+      let end = i + 1;
+      while (end < str.length && /[@a-zA-Z0-9_]/.test(str[end])) {
+        end++;
+      }
+      const rawName = str.slice(i, end);
+      let ws = end;
+      while (ws < str.length && /\s/.test(str[ws])) {
+        ws++;
+      }
+      if (ws < str.length && str[ws] === '(') {
+        out.add(rawName.startsWith('@') ? rawName.slice(1) : rawName);
+        i = ws + 1;
+        continue;
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Shared scalar literal token parser for both expression evaluation and argument syntax.
+ * Returns { matched: true, value } or { matched: false }.
+ */
+function parseLiteralToken(rawV) {
+  if (rawV === 'null') return { matched: true, value: null };
+  if (rawV === 'true') return { matched: true, value: true };
+  if (rawV === 'false') return { matched: true, value: false };
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(rawV)) {
+    return { matched: true, value: Number(rawV) };
+  }
+  if (
+    (rawV.startsWith('"') && rawV.endsWith('"') && rawV.length >= 2) ||
+    (rawV.startsWith("'") && rawV.endsWith("'") && rawV.length >= 2)
+  ) {
+    const q = rawV[0];
+    return {
+      matched: true,
+      value: rawV.slice(1, -1).replace(new RegExp(`\\\\([${q}\\\\])`, 'g'), '$1'),
+    };
+  }
+  return { matched: false, value: undefined };
+}
+
+/**
+ * Parses a single argument value token inside named/positional argument syntax.
+ */
+function parseArgValue(rawV, dataModel, scope, extraCtx = null) {
+  const lit = parseLiteralToken(rawV);
+  if (lit.matched) return lit.value;
+
+  if (rawV.startsWith('${') && rawV.endsWith('}')) {
+    const innerExpr = rawV.slice(2, -1).trim();
+    return evalExpression(innerExpr, dataModel, scope, extraCtx);
+  }
+  if (!isNaN(Number(rawV)) && rawV !== '') {
+    return Number(rawV);
+  }
+  if (rawV.match(/^([@a-zA-Z0-9_]+)\((.*)\)$/s)) {
+    // Nested function call (CR-N9b)
+    return evalExpression(rawV, dataModel, scope, extraCtx);
+  }
+  if (rawV.startsWith('/')) {
+    return getValueByPath(dataModel, rawV, scope);
+  }
+  // Relative path preferred, otherwise treated as string literal (e.g. currency: EUR)
+  const pathVal = getValueByPath(dataModel, rawV, scope);
+  return pathVal !== undefined ? pathVal : rawV;
+}
+
+/**
  * Parses named argument string like `value: ${/price}, currency: EUR`
  */
-function parseNamedArgs(str, dataModel, scope) {
+function parseNamedArgs(str, dataModel, scope, extraCtx = null) {
   const args = {};
   let depth = 0;
   let inQuote = null;
@@ -197,62 +530,12 @@ function parseNamedArgs(str, dataModel, scope) {
       if (k === '__proto__' || k === 'prototype' || k === 'constructor') {
         continue;
       }
-      let rawV = part.slice(colonIdx + 1).trim();
-
-      // Quoted string (supports \" and \\ unescaping)
-      if (
-        (rawV.startsWith('"') && rawV.endsWith('"')) ||
-        (rawV.startsWith("'") && rawV.endsWith("'"))
-      ) {
-        const q = rawV[0];
-        args[k] = rawV.slice(1, -1).replace(new RegExp(`\\\\([${q}\\\\])`, 'g'), '$1');
-      } else if (rawV.startsWith('${') && rawV.endsWith('}')) {
-        // Nested expression
-        const innerExpr = rawV.slice(2, -1).trim();
-        args[k] = evalExpression(innerExpr, dataModel, scope);
-      } else if (!isNaN(Number(rawV)) && rawV !== '') {
-        args[k] = Number(rawV);
-      } else if (rawV === 'true') {
-        args[k] = true;
-      } else if (rawV === 'false') {
-        args[k] = false;
-      } else if (rawV.match(/^([@a-zA-Z0-9_]+)\((.*)\)$/s)) {
-        // Nested function call (CR-N9b)
-        args[k] = evalExpression(rawV, dataModel, scope);
-      } else if (rawV.startsWith('/')) {
-        // Absolute path reference
-        args[k] = getValueByPath(dataModel, rawV, scope);
-      } else {
-        // Relative path preferred, otherwise treated as string literal (e.g. currency: EUR)
-        const pathVal = getValueByPath(dataModel, rawV, scope);
-        args[k] = pathVal !== undefined ? pathVal : rawV;
-      }
+      const rawV = part.slice(colonIdx + 1).trim();
+      args[k] = parseArgValue(rawV, dataModel, scope, extraCtx);
     } else if (parts.length === 1) {
       // Default single positional argument automatically mapped to 'value' (e.g. not(/flag) or required(/name))
       const rawV = part.trim();
-      if (
-        (rawV.startsWith('"') && rawV.endsWith('"')) ||
-        (rawV.startsWith("'") && rawV.endsWith("'"))
-      ) {
-        const q = rawV[0];
-        args.value = rawV.slice(1, -1).replace(new RegExp(`\\\\([${q}\\\\])`, 'g'), '$1');
-      } else if (rawV.startsWith('${') && rawV.endsWith('}')) {
-        const innerExpr = rawV.slice(2, -1).trim();
-        args.value = evalExpression(innerExpr, dataModel, scope);
-      } else if (!isNaN(Number(rawV)) && rawV !== '') {
-        args.value = Number(rawV);
-      } else if (rawV === 'true') {
-        args.value = true;
-      } else if (rawV === 'false') {
-        args.value = false;
-      } else if (rawV.match(/^([@a-zA-Z0-9_]+)\((.*)\)$/s)) {
-        args.value = evalExpression(rawV, dataModel, scope);
-      } else if (rawV.startsWith('/')) {
-        args.value = getValueByPath(dataModel, rawV, scope);
-      } else {
-        const pathVal = getValueByPath(dataModel, rawV, scope);
-        args.value = pathVal !== undefined ? pathVal : rawV;
-      }
+      args.value = parseArgValue(rawV, dataModel, scope, extraCtx);
     }
   }
 
@@ -262,59 +545,92 @@ function parseNamedArgs(str, dataModel, scope) {
 /**
  * Evaluates single expression (path or function call)
  */
-function evalExpression(expr, dataModel, scope) {
+function evalExpression(expr, dataModel, scope, extraCtx = null) {
   const trimmed = expr.trim();
   if (!trimmed) return '';
 
-  // 1. Function call: fnName(args...)
+  // 1. Literal keywords, numbers, and quoted strings
+  const lit = parseLiteralToken(trimmed);
+  if (lit.matched) return lit.value;
+
+  // 2. Function call: fnName(args...)
   const fnMatch = trimmed.match(/^([@a-zA-Z0-9_]+)\((.*)\)$/s);
   if (fnMatch) {
     const fnName = fnMatch[1];
     const argStr = fnMatch[2];
-    const parsedArgs = parseNamedArgs(argStr, dataModel, scope);
-    return evaluateFunction(fnName, parsedArgs, dataModel, scope);
+    const parsedArgs = parseNamedArgs(argStr, dataModel, scope, extraCtx);
+    return invokeResolvedFunction(fnName, parsedArgs, dataModel, scope, extraCtx);
   }
 
-  // 2. Path evaluation
+  // 3. Path evaluation
   return getValueByPath(dataModel, trimmed, scope);
+}
+
+/**
+ * Single-pass template tokenizer handling escaped \${ and nested ${...} expressions uniformly.
+ */
+function scanTemplateInterpolation(str, onText, onExpr) {
+  let textStart = 0;
+  for (let i = 0; i < str.length; ) {
+    if (str[i] === '\\' && str.startsWith('${', i + 1)) {
+      if (onText) {
+        if (i > textStart) onText(str.slice(textStart, i));
+        onText('${');
+      }
+      i += 3;
+      textStart = i;
+      continue;
+    }
+    if (str.startsWith('${', i)) {
+      const closeIdx = findCloseBrace(str, i + 2);
+      if (closeIdx < 0) {
+        if (onText) onText(str.slice(textStart));
+        return;
+      }
+      if (onText && i > textStart) onText(str.slice(textStart, i));
+      if (onExpr) onExpr(str.slice(i + 2, closeIdx));
+      i = closeIdx + 1;
+      textStart = i;
+      continue;
+    }
+    i++;
+  }
+  if (onText && textStart < str.length) {
+    onText(str.slice(textStart));
+  }
+}
+
+/**
+ * Extracts function names referenced inside interpolation expressions using the same tokenizer as interpolate().
+ */
+function extractTemplateFunctionNames(str, out = new Set()) {
+  if (typeof str !== 'string' || !str.includes('${')) return out;
+  scanTemplateInterpolation(str, null, (rawExpr) => {
+    extractExprFunctionNames(rawExpr, out);
+  });
+  return out;
 }
 
 /**
  * Single-pass safe template interpolation (prevents secondary injection, supports \${ escaping)
  */
-function interpolate(str, dataModel, scope) {
+function interpolate(str, dataModel, scope, extraCtx = null) {
   let out = '';
-  for (let i = 0; i < str.length; ) {
-    // 1. Supports escaping: \${ -> ${
-    if (str[i] === '\\' && str.startsWith('${', i + 1)) {
-      out += '${';
-      i += 3;
-      continue;
-    }
-
-    // 2. Match ${...}
-    if (str.startsWith('${', i)) {
-      const closeIdx = findCloseBrace(str, i + 2);
-      if (closeIdx < 0) {
-        out += str.slice(i);
-        break;
-      }
-      const expr = str.slice(i + 2, closeIdx).trim();
-      const val = evalExpression(expr, dataModel, scope);
+  scanTemplateInterpolation(
+    str,
+    (lit) => { out += lit; },
+    (rawExpr) => {
+      const val = evalExpression(rawExpr.trim(), dataModel, scope, extraCtx);
       out += stringifyValue(val);
-      i = closeIdx + 1;
-      continue;
     }
-
-    out += str[i++];
-  }
+  );
   return out;
 }
 
 /**
  * Resolve A2UI property value supporting constants, {"@path": "xxx"} pointer references, and functions
  */
-function resolveValue(val, dataModel, scope = null) {
+function resolveValue(val, dataModel, scope = null, extraCtx = null) {
   if (val == null) return val;
 
   // 1. Path pointer object: {"@path": "title"}, {"path": "title"} or {"@path": ""}
@@ -327,12 +643,16 @@ function resolveValue(val, dataModel, scope = null) {
   // 2. Function call object: {"@call": "formatCurrency", "args": {...}} or legacy {"call": ...}
   if (isFunctionCall(val)) {
     const fnName = val['@call'] !== undefined ? val['@call'] : val.call;
-    return evaluateFunction(fnName, val.args, dataModel, scope);
+    const callCatalogId = val['@catalogId'] !== undefined ? val['@catalogId'] : val.catalogId;
+    const callCtx = callCatalogId !== undefined
+      ? Object.assign({}, extraCtx || {}, { catalogId: callCatalogId, explicitCallCatalogId: true })
+      : (extraCtx && extraCtx.explicitCallCatalogId ? Object.assign({}, extraCtx, { explicitCallCatalogId: false }) : extraCtx);
+    return evaluateFunction(fnName, val.args, dataModel, scope, callCtx);
   }
 
   // 3. String template interpolation: single pass scan to prevent double injection
   if (typeof val === 'string' && val.includes('${')) {
-    return interpolate(val, dataModel, scope);
+    return interpolate(val, dataModel, scope, extraCtx);
   }
 
   return val;
@@ -605,7 +925,7 @@ function toBool(v) {
     if (s === 'true' || s === '1' || s === 'on' || s === 'yes') return true;
   }
   if (typeof v === 'object' && 'valid' in v) {
-    return Boolean(v.valid);
+    return typeof v.valid === 'boolean' ? v.valid : false;
   }
   return Boolean(v);
 }
@@ -770,6 +1090,14 @@ function openUrl(url) {
  */
 const DEFAULT_CATALOG_ID = 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json';
 
+const BUILTIN_BASIC_CATALOG = Object.freeze({
+  catalogId: DEFAULT_CATALOG_ID,
+  protocolVersion: '1.0',
+  functions: BUILTIN_BASIC_FUNCTIONS,
+  allowedCallers: Object.freeze(['agent', 'renderer']),
+  isBuiltin: true,
+});
+
 function createRendererCapabilities(supportedCatalogs) {
   let catalogIds = [];
   let inlineCatalogs = undefined;
@@ -820,17 +1148,25 @@ function createRendererCapabilities(supportedCatalogs) {
 }
 
 /**
- * Evaluates official 15 built-in functions
+ * Evaluates official 15 built-in functions and optional engine-registered extension functions
  */
-function evaluateFunction(funcName, args = {}, dataModel = {}, scope = null) {
-  const normalizedName = typeof funcName === 'string' && funcName.startsWith('@')
-    ? funcName.slice(1)
-    : funcName;
-  const resolvedArgs = {};
-  if (args && typeof args === 'object') {
-    for (const k of Object.keys(args)) {
-      resolvedArgs[k] = resolveDeep(args[k], dataModel, scope);
+function evaluateFunction(funcName, args = {}, dataModel = {}, scope = null, extraCtx = null) {
+  const argsCtx = extraCtx && extraCtx.explicitCallCatalogId
+    ? Object.assign({}, extraCtx, { explicitCallCatalogId: false })
+    : extraCtx;
+  const resolvedArgs = buildSafeArgsObject(args, dataModel, scope, argsCtx, !(extraCtx && extraCtx.argsAlreadyResolved));
+  return invokeResolvedFunction(funcName, resolvedArgs, dataModel, scope, extraCtx);
+}
+
+function invokeResolvedFunction(funcName, resolvedArgsInput = {}, dataModel = {}, scope = null, extraCtx = null) {
+  const resolvedArgs = buildSafeArgsObject(resolvedArgsInput, dataModel, scope, extraCtx, false);
+  const auth = resolveAndAuthorizeFunction(funcName, extraCtx);
+  const normalizedName = auth.normalizedName;
+  if (!auth.allowed) {
+    if (extraCtx && typeof extraCtx.onBoundaryError === 'function') {
+      extraCtx.onBoundaryError(auth.reason);
     }
+    return undefined;
   }
 
   switch (normalizedName) {
@@ -866,6 +1202,23 @@ function evaluateFunction(funcName, args = {}, dataModel = {}, scope = null) {
         rawDate = rawDate.trim().length === 10 ? num * 1000 : num;
       } else if (typeof rawDate === 'number' && rawDate > 0 && rawDate < 10000000000) {
         rawDate = rawDate * 1000;
+      }
+      if (typeof rawDate === 'string') {
+        const ymdMatch = rawDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/);
+        if (ymdMatch) {
+          const y = Number(ymdMatch[1]);
+          const m = Number(ymdMatch[2]);
+          const day = Number(ymdMatch[3]);
+          const checkUtc = new Date(Date.UTC(y, m - 1, day));
+          if (
+            m < 1 || m > 12 || day < 1 || day > 31 ||
+            checkUtc.getUTCFullYear() !== y ||
+            checkUtc.getUTCMonth() + 1 !== m ||
+            checkUtc.getUTCDate() !== day
+          ) {
+            return '';
+          }
+        }
       }
       const d = new Date(rawDate);
       if (isNaN(d.getTime())) return String(rawDate);
@@ -927,11 +1280,17 @@ function evaluateFunction(funcName, args = {}, dataModel = {}, scope = null) {
 
     case 'numeric': {
       const val = resolvedArgs.value;
-      if (val === '' || val === null || val === undefined || typeof val === 'boolean' || Array.isArray(val)) {
+      if (val === '' || val === null || val === undefined || typeof val === 'boolean' || Array.isArray(val) || typeof val === 'object') {
         return false;
       }
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (!trimmed || !/^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(trimmed)) {
+          return false;
+        }
+      }
       const num = Number(val);
-      if (isNaN(num)) return false;
+      if (!Number.isFinite(num)) return false;
       const min = resolvedArgs.min !== undefined ? Number(resolvedArgs.min) : -Infinity;
       const max = resolvedArgs.max !== undefined ? Number(resolvedArgs.max) : Infinity;
       return num >= min && num <= max;
@@ -992,10 +1351,13 @@ function evaluateFunction(funcName, args = {}, dataModel = {}, scope = null) {
     }
 
     case 'openUrl': {
-      // Pure function computation: never call side-effect APIs like wx.setClipboardData or wx.showToast during render evaluation
+      // Pure function computation during render evaluation; side-effect openUrl executes only under user activation
       const targetUrl = resolvedArgs.url !== undefined
         ? resolvedArgs.url
         : (resolvedArgs.target !== undefined ? resolvedArgs.target : resolvedArgs.value);
+      if (extraCtx && extraCtx.allowUserActivation === true) {
+        return openUrl(targetUrl);
+      }
       if (typeof targetUrl === 'string') {
         const trimmed = targetUrl.trim();
         if (/^https?:\/\//i.test(trimmed)) {
@@ -1005,8 +1367,49 @@ function evaluateFunction(funcName, args = {}, dataModel = {}, scope = null) {
       return '';
     }
 
-    default:
+    default: {
+      const handlerCtx = extraCtx
+        ? {
+            engine: extraCtx.engine || null,
+            surfaceId: extraCtx.surfaceId || null,
+            catalogId: (auth.ownerCatalog && auth.ownerCatalog.catalogId) || extraCtx.catalogId || null,
+            dataModel,
+            scope,
+            caller: extraCtx.caller || null,
+            allowUserActivation: Boolean(extraCtx.allowUserActivation),
+            argsResolved: true,
+            ...(extraCtx.visitingChecks ? { visitingChecks: extraCtx.visitingChecks } : {}),
+            ...(extraCtx.checkState ? { checkState: extraCtx.checkState } : {}),
+          }
+        : null;
+
+      if (auth.ownerCatalog) {
+        const ownerHandler = lookupCatalogHandler(auth.ownerCatalog, normalizedName, funcName);
+        if (typeof ownerHandler === 'function') {
+          return ownerHandler(resolvedArgs, handlerCtx);
+        }
+      }
+
+      if (extraCtx && extraCtx.customFunctions && !(extraCtx.strictCatalog && extraCtx.explicitCallCatalogId && !auth.ownerCatalog)) {
+        const customMap = extraCtx.customFunctions;
+        const customHandler = customMap instanceof Map
+          ? (customMap.get(normalizedName) || customMap.get(funcName))
+          : (customMap[normalizedName] || customMap[funcName]);
+        if (typeof customHandler === 'function') {
+          return customHandler(resolvedArgs, handlerCtx);
+        }
+      }
+      if (extraCtx && extraCtx.allowUserActivation === true && extraCtx.rendererFunctions) {
+        const rendererMap = extraCtx.rendererFunctions;
+        const rendererHandler = rendererMap instanceof Map
+          ? (rendererMap.get(normalizedName) || rendererMap.get(funcName))
+          : (rendererMap[normalizedName] || rendererMap[funcName]);
+        if (typeof rendererHandler === 'function') {
+          return rendererHandler(resolvedArgs, extraCtx.surfaceId || null, extraCtx.engine || null);
+        }
+      }
       return resolvedArgs.value !== undefined ? String(resolvedArgs.value) : '';
+    }
   }
 }
 
@@ -1018,7 +1421,18 @@ module.exports = {
   getValueByPath,
   resolveValue,
   resolveDeep,
+  coerceDynamicString,
   evaluateFunction,
+  invokeResolvedFunction,
+  resolveAndAuthorizeFunction,
+  lookupCatalogHandler,
+  BUILTIN_BASIC_FUNCTIONS,
+  BUILTIN_RENDERER_FUNCTIONS,
+  DEFAULT_CATALOG_ID,
+  BUILTIN_BASIC_CATALOG,
+  findCloseBrace,
+  extractExprFunctionNames,
+  extractTemplateFunctionNames,
   isSafeRegex,
   executePluralize,
   openUrl,

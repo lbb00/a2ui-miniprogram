@@ -37,10 +37,22 @@ export interface ActionEvent {
   [key: string]: any;
 }
 
+export interface ActionFunctionCall {
+  '@call'?: string;
+  call?: string;
+  name?: string;
+  '@catalogId'?: string;
+  catalogId?: string;
+  args?: Record<string, any>;
+  [key: string]: any;
+}
+
 export interface ActionDefinition {
   event?: ActionEvent;
+  functionCall?: ActionFunctionCall;
   name?: string;
   context?: Record<string, any>;
+  userMessage?: any;
   [key: string]: any;
 }
 
@@ -53,15 +65,20 @@ export interface ComponentDefinition {
   value?: any;
   text?: any;
   label?: any;
+  name?: string | { svgPath: string | any } | any;
+  poster?: string | any;
+  posterUrl?: string | any;
+  axis?: 'horizontal' | 'vertical' | string | any;
+  filterable?: boolean | any;
   options?: any[];
   disabled?: boolean | any;
-  variant?: 'multipleSelection' | 'mutuallyExclusive' | string;
+  variant?: 'default' | 'primary' | 'borderless' | 'outlined' | 'multipleSelection' | 'mutuallyExclusive' | string;
   displayStyle?: 'checkbox' | 'chips' | 'picker' | string;
   mutuallyExclusive?: boolean;
   enableDate?: boolean;
   enableTime?: boolean;
-  min?: number;
-  max?: number;
+  min?: number | string | any;
+  max?: number | string | any;
   step?: number;
   steps?: number;
   weight?: number;
@@ -81,6 +98,9 @@ export interface CreateSurfacePayload {
   surfaceId: string;
   catalogId?: string;
   '@catalogId'?: string;
+  catalogIds?: string[];
+  '@catalogIds'?: string[];
+  protocolVersion?: string;
   components?: ComponentDefinition[];
   dataModel?: Record<string, any>;
   sendDataModel?: boolean;
@@ -172,8 +192,9 @@ export interface OutboundErrorMessage {
   version: '1.0' | 'v1.0';
   error: {
     code: ErrorCode | string;
-    surfaceId: string;
-    path: string;
+    surfaceId?: string;
+    path?: string;
+    functionCallId?: string;
     message: string;
   };
   renderer_to_agent?: {
@@ -235,6 +256,19 @@ export interface RenderNode {
   displayStyle?: string;
   variant?: string;
   mutuallyExclusive?: boolean;
+  filterable?: boolean;
+  axis?: 'horizontal' | 'vertical' | string;
+  poster?: string;
+  posterUrl?: string;
+  min?: number | string;
+  max?: number | string;
+  minDate?: string;
+  maxDate?: string;
+  minTime?: string;
+  maxTime?: string;
+  svgPath?: string;
+  svgDataUri?: string;
+  iconGlyph?: string;
   dateValue?: string;
   timeValue?: string;
   timeSec?: string;
@@ -273,8 +307,28 @@ export interface RendererCapabilitiesMessage {
   };
 }
 
+export interface CatalogFunctionMetadata {
+  name?: string;
+  allowedCallers?: string[];
+  requiresUserActivation?: boolean;
+}
+
+export interface CatalogDefinition {
+  components?: string[];
+  functions?: (string | CatalogFunctionMetadata)[] | Record<string, CatalogFunctionMetadata>;
+  functionHandlers?: Record<string, (args: Record<string, any>, ctx?: any) => any>;
+  allowedCallers?: string[];
+  protocolVersion?: string;
+  requiresUserActivation?: boolean;
+  strict?: boolean;
+  compatibleCatalogIds?: string[];
+  propagateToAllSurfaces?: boolean;
+}
+
 export interface A2UIEngineOptions {
   legacyOutbound?: boolean;
+  strictCatalog?: boolean;
+  warnDeprecatedTheme?: boolean;
 }
 
 export class A2UIEngine {
@@ -282,7 +336,10 @@ export class A2UIEngine {
 
   surfaces: Map<string, any>;
   legacyOutbound: boolean;
+  strictCatalog: boolean;
+  warnDeprecatedTheme: boolean;
   catalogs: Map<string, any>;
+  customFunctions: Map<string, Function>;
   pendingAgentCalls: Map<string, any>;
 
   /**
@@ -326,17 +383,26 @@ export class A2UIEngine {
   registerCustomComponent(name: string, schema?: Record<string, any>): void;
 
   /**
+   * Add or register a catalog definition and optional function handlers.
+   * By default (when strictCatalog is false), registration stores metadata only and does not enforce authorization.
+   * components, functions and allowedCallers are descriptive, not access-control lists.
+   * Callers must authorize untrusted requests before dispatching them to the engine.
+   */
+  addCatalog(catalogId: string, def?: CatalogDefinition): any;
+
+  /**
    * Register catalog metadata only; this does not enforce authorization.
    * components, functions and allowedCallers are descriptive, not access-control lists.
    * Callers must authorize untrusted requests before dispatching them to the engine.
    */
-  registerCatalog(
-    catalogId: string,
-    def?: {
-      components?: string[];
-      functions?: string[];
-      allowedCallers?: string[];
-    }
+  registerCatalog(catalogId: string, def?: CatalogDefinition): any;
+
+  /**
+   * Register an extension expression/action function (e.g. Foundation Catalog functions)
+   */
+  registerFunction(
+    name: string,
+    handler: (args: Record<string, any>, ctx?: any) => any
   ): void;
 
   /**
@@ -383,7 +449,30 @@ export class A2UIEngine {
   /**
    * Create an outbound Action message
    */
-  createActionMessage(surfaceId: string, instanceId: string): OutboundActionMessage | null;
+  createActionMessage(
+    surfaceId: string,
+    instanceId: string,
+    customContext?: Record<string, any> | null,
+    actionOverride?: Record<string, any> | null
+  ): OutboundActionMessage | null;
+
+  /**
+   * Execute component Action (supports v1.0 Action.functionCall under user activation or delegates Action.event)
+   */
+  executeAction(
+    surfaceId: string,
+    instanceId: string,
+    customContext?: Record<string, any> | null,
+    actionOverride?: Record<string, any> | null
+  ):
+    | OutboundActionMessage
+    | { type: 'functionCall'; functionName: string; result: any; surfaceId: string; sourceComponentId: string }
+    | Promise<
+        | OutboundActionMessage
+        | { type: 'functionCall'; functionName: string; result: any; surfaceId: string; sourceComponentId: string }
+        | null
+      >
+    | null;
 
   /**
    * Create a custom outbound Action message
@@ -397,12 +486,24 @@ export class A2UIEngine {
   /**
    * Create an outbound error message
    */
-  createErrorMessage(surfaceId: string, code: ErrorCode | string, path: string, message: string): OutboundErrorMessage;
+  createErrorMessage(
+    surfaceId: string,
+    code: ErrorCode | string,
+    path: string,
+    message: string,
+    options?: { functionCallId?: string }
+  ): OutboundErrorMessage;
 
   /**
    * Emit an error message through the error and outbound listeners
    */
-  emitError(surfaceId: string, code: ErrorCode | string, path: string, message: string): OutboundErrorMessage;
+  emitError(
+    surfaceId: string,
+    code: ErrorCode | string,
+    path: string,
+    message: string,
+    options?: { functionCallId?: string }
+  ): OutboundErrorMessage;
 
   /**
    * Handle user input changes
@@ -433,9 +534,10 @@ export class A2UIEngine {
 export function isPathBinding(val: any, strict?: boolean): boolean;
 export function isFunctionCall(val: any): boolean;
 export function getValueByPath(dataModel: any, path: string, scope?: any): any;
-export function resolveValue(val: any, dataModel: any, scope?: any): any;
-export function resolveDeep(target: any, dataModel: any, scope?: any, depth?: number, seen?: WeakSet<any>): any;
-export function evaluateFunction(funcName: string, args?: Record<string, any>, dataModel?: any, scope?: any): any;
+export function resolveValue(val: any, dataModel: any, scope?: any, extraCtx?: Record<string, any>): any;
+export function resolveDeep(target: any, dataModel: any, scope?: any, depth?: number, seen?: WeakSet<any>, extraCtx?: Record<string, any>): any;
+export function coerceDynamicString<T = any>(val: T): string | T;
+export function evaluateFunction(funcName: string, args?: Record<string, any>, dataModel?: any, scope?: any, extraCtx?: Record<string, any>): any;
 export function isSafeRegex(pattern: string): boolean;
 export function executePluralize(value: number, forms: Record<string, any>, locale?: string): string;
 export function openUrl(url: string): { success: boolean; error?: string };

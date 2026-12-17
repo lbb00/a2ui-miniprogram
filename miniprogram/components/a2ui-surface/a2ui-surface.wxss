@@ -208,7 +208,9 @@ page.a2ui-dark {
 /* When parent Column is center-aligned, Row children should self-shrink to content and align horizontally centered */
 .a2ui-column.a2ui-align-center > .a2ui-row {
   width: auto;
+  max-width: 100%;
   align-self: center;
+  flex-wrap: wrap;
 }
 .a2ui-column.a2ui-align-center > .a2ui-row.a2ui-justify-spaceBetween,
 .a2ui-column.a2ui-align-center > .a2ui-row.a2ui-justify-spaceAround,
@@ -227,10 +229,19 @@ page.a2ui-dark {
 /* Row flex item wrapper (aligned with Flutter layout.dart) */
 .a2ui-row-item {
   box-sizing: border-box;
+  max-width: 100%;
 }
 
 .a2ui-row-item.a2ui-item-flex {
   min-width: 0;
+  overflow: hidden;
+}
+
+.a2ui-row-item.a2ui-item-flex > .a2ui-column,
+.a2ui-row-item.a2ui-item-flex > .a2ui-card,
+.a2ui-row-item.a2ui-item-flex .a2ui-card {
+  width: 100%;
+  max-width: 100%;
 }
 
 .a2ui-row-item.a2ui-item-own {
@@ -239,6 +250,12 @@ page.a2ui-dark {
 
 .a2ui-row-item.a2ui-item-flex > .a2ui-btn {
   width: 100%;
+}
+
+.a2ui-column > .a2ui-image,
+.a2ui-card > .a2ui-image,
+.a2ui-row-item.a2ui-item-flex .a2ui-image {
+  max-width: 100%;
 }
 
 .a2ui-row-item > .a2ui-form-item,
@@ -276,6 +293,12 @@ page.a2ui-dark {
   width: 100% !important;
   height: 280rpx !important;
   border-radius: 24rpx;
+}
+
+.a2ui-row-item .a2ui-image.a2ui-image-mediumFeature {
+  width: 100% !important;
+  height: 180rpx !important;
+  border-radius: 16rpx;
 }
 
 /* First item caption alignment (aligned with 18_track-list index column) */
@@ -543,12 +566,31 @@ page.a2ui-dark {
   margin: 20rpx 0;
 }
 
+.a2ui-divider-horizontal {
+  width: 100%;
+  height: 1rpx;
+}
+
+.a2ui-divider-vertical {
+  width: 1rpx;
+  height: auto;
+  min-height: 32rpx;
+  align-self: stretch;
+  margin: 0 16rpx;
+}
+
 .a2ui-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-size: 32rpx;
   margin-right: 12rpx;
+}
+
+.a2ui-icon-svg {
+  width: 36rpx;
+  height: 36rpx;
+  display: block;
 }
 
 /* CheckBox */
@@ -565,6 +607,19 @@ page.a2ui-dark {
 }
 
 /* ChoicePicker */
+.a2ui-choice-filter {
+  width: 100%;
+  height: 68rpx;
+  background: var(--a2ui-input-bg, #f8fafc);
+  border-radius: 12rpx;
+  padding: 0 22rpx;
+  font-size: 26rpx;
+  color: var(--a2ui-text-primary, #1f2937);
+  box-sizing: border-box;
+  border: 1rpx solid var(--a2ui-border-color, rgba(0, 0, 0, 0.08));
+  margin-bottom: 14rpx;
+}
+
 .a2ui-picker-view,
 .a2ui-picker-box {
   background: var(--a2ui-input-bg, #f8fafc);
@@ -802,6 +857,46 @@ page.a2ui-dark {
   gap: 16rpx;
   width: 100%;
   box-sizing: border-box;
+}
+
+.a2ui-audio-toggle {
+  width: 68rpx;
+  height: 68rpx;
+  border-radius: 50%;
+  background: var(--a2ui-primary-color, #0284c7);
+  color: var(--a2ui-primary-contrast, #ffffff);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.a2ui-audio-toggle.playing {
+  background: var(--a2ui-color-primary-dark, #0f5bb8);
+}
+
+.a2ui-audio-toggle-icon {
+  font-size: 28rpx;
+  line-height: 1;
+}
+
+.a2ui-audio-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4rpx;
+}
+
+.a2ui-audio-title {
+  margin-bottom: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.a2ui-audio-status {
+  font-size: 22rpx;
 }
 
 .a2ui-video {

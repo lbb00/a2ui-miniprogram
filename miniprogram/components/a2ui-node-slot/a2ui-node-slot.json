@@ -1,6 +1,8 @@
 {
   "component": true,
   "usingComponents": {
+    "a2ui-surface-layer": "../a2ui-surface-layer/a2ui-surface-layer",
+    "a2ui-node-slot": "./a2ui-node-slot",
     "a2ui-custom-fallback": "../a2ui-custom-fallback/a2ui-custom-fallback"
   },
   "componentGenerics": {

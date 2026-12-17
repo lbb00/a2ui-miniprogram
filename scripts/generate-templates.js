@@ -5,19 +5,20 @@ function generateTemplate(level, maxLevel = 4) {
   const isLeaf = level >= maxLevel;
   const next = level + 1;
   const childInvocation = isLeaf
-    ? `<a2ui-surface-layer node="{{item}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" />`
+    ? `<a2ui-surface-layer node="{{item}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" generic:a2ui-custom-node="a2ui-custom-node" />`
     : `<template is="tmpl_${next}_node" data="{{ i: item, surfaceId, uiState }}" />`;
 
   const triggerInvocation = isLeaf
-    ? `<a2ui-surface-layer node="{{i.triggerNode || (!i.contentNode && i.children && i.children[0])}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" />`
+    ? `<a2ui-surface-layer node="{{i.triggerNode || (!i.contentNode && i.children && i.children[0])}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" generic:a2ui-custom-node="a2ui-custom-node" />`
     : `<template is="tmpl_${next}_node" data="{{ i: i.triggerNode || (!i.contentNode && i.children && i.children[0]), surfaceId, uiState }}" />`;
 
   const contentInvocation = isLeaf
-    ? `<a2ui-surface-layer node="{{i.contentNode || (i.children && (i.triggerNode ? i.children[1] : (i.children[1] || i.children[0])))}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" />`
+    ? `<a2ui-surface-layer node="{{i.contentNode || (i.children && (i.triggerNode ? i.children[1] : (i.children[1] || i.children[0])))}}" surfaceId="{{surfaceId}}" uiState="{{uiState}}" generic:a2ui-custom-node="a2ui-custom-node" />`
     : `<template is="tmpl_${next}_node" data="{{ i: i.contentNode || (i.children && (i.triggerNode ? i.children[1] : (i.children[1] || i.children[0]))), surfaceId, uiState }}" />`;
 
   return `<!-- ==================== LEVEL ${level} Template ==================== -->
 <template name="tmpl_${level}_node">
+  <block wx:if="{{i && i.visible !== false}}">
   <!-- 1. Column -->
   <view wx:if="{{i.component === 'Column'}}" class="a2ui-column a2ui-align-{{i.align}} a2ui-justify-{{i.justify}}">
     <block wx:for="{{i.children}}" wx:key="id">
@@ -102,11 +103,12 @@ function generateTemplate(level, maxLevel = 4) {
 
   <!-- 8. Icon (Optimized: direct use of pre-parsed node.iconGlyph, O1) -->
   <view wx:elif="{{i.component === 'Icon'}}" class="a2ui-icon a2ui-icon-{{i.name}}">
-    <text>{{i.iconGlyph || '✦'}}</text>
+    <image wx:if="{{i.svgDataUri}}" class="a2ui-icon-svg" src="{{i.svgDataUri}}" mode="aspectFit" />
+    <text wx:else>{{i.iconGlyph || '✦'}}</text>
   </view>
 
   <!-- 9. Divider -->
-  <view wx:elif="{{i.component === 'Divider'}}" class="a2ui-divider" />
+  <view wx:elif="{{i.component === 'Divider'}}" class="a2ui-divider {{i.axis === 'vertical' ? 'a2ui-divider-vertical' : 'a2ui-divider-horizontal'}}" />
 
   <!-- 10. CheckBox (Optimized: wrapped in label to support full area tap, L1) -->
   <view wx:elif="{{i.component === 'CheckBox'}}" class="a2ui-checkbox-wrap">
@@ -127,10 +129,20 @@ function generateTemplate(level, maxLevel = 4) {
   <!-- 12. ChoicePicker (CR-2 & L1/L2: supports options array, single/multiple chips, and dropdown selector) -->
   <view wx:elif="{{i.component === 'ChoicePicker'}}" class="a2ui-picker-wrap">
     <text class="a2ui-label">{{i.label || 'Select'}}</text>
+    <input
+      wx:if="{{i.filterable}}"
+      class="a2ui-choice-filter"
+      value="{{uiState[i.uiKey + '_filter'] || ''}}"
+      placeholder="Filter options..."
+      disabled="{{i.disabled}}"
+      data-id="{{i.id}}"
+      data-uikey="{{i.uiKey}}"
+      bindinput="onChoiceFilterInput"
+    />
     <!-- 1. Chips mode (supports single and multiple choice chips, L2) -->
     <view wx:if="{{i.displayStyle === 'chips'}}" class="a2ui-choice-chips-wrap">
       <view 
-        wx:for="{{i.options}}" 
+        wx:for="{{i.filterable ? tools.filterOptions(i.options, uiState[i.uiKey + '_filter']) : i.options}}" 
         wx:for-item="opt" 
         wx:key="value" 
         class="a2ui-choice-chip {{opt.selected ? 'selected' : ''}} {{i.disabled ? 'disabled' : ''}}"
@@ -144,15 +156,15 @@ function generateTemplate(level, maxLevel = 4) {
     </view>
     <!-- 2. Multiple selection list mode (mutuallyExclusive === false or displayStyle === 'checkbox') -->
     <block wx:elif="{{i.mutuallyExclusive === false || i.displayStyle === 'checkbox'}}">
-      <checkbox-group class="a2ui-choice-multi-group" data-id="{{i.id}}" data-path="{{i.valuePath}}" data-kind="choice-multi" bindchange="handleInput">
-        <label class="a2ui-choice-multi-item {{opt.selected ? 'checked' : ''}}" wx:for="{{i.options}}" wx:for-item="opt" wx:key="value">
+      <checkbox-group class="a2ui-choice-multi-group" data-id="{{i.id}}" data-uikey="{{i.uiKey}}" data-path="{{i.valuePath}}" data-kind="choice-multi" bindchange="handleInput">
+        <label class="a2ui-choice-multi-item {{opt.selected ? 'checked' : ''}}" wx:for="{{i.filterable ? tools.filterOptions(i.options, uiState[i.uiKey + '_filter']) : i.options}}" wx:for-item="opt" wx:key="value">
           <checkbox value="{{opt.value}}" checked="{{opt.selected}}" disabled="{{i.disabled}}" />
           <text class="a2ui-choice-multi-label">{{opt.label}}</text>
         </label>
       </checkbox-group>
     </block>
     <!-- 3. Default Selector Picker single selection -->
-    <picker wx:else mode="selector" range="{{i.options}}" range-key="label" value="{{i.selectedIndex != null && i.selectedIndex !== '' ? i.selectedIndex : 0}}" disabled="{{i.disabled}}" data-id="{{i.id}}" data-path="{{i.valuePath}}" bindchange="handlePickerChange">
+    <picker wx:else class="a2ui-choice-picker" mode="selector" range="{{i.filterable ? tools.filterOptions(i.options, uiState[i.uiKey + '_filter']) : i.options}}" range-key="label" value="{{i.filterable ? tools.selectedIndexForVisible(i.options, uiState[i.uiKey + '_filter'], i.selectedValues) : (i.selectedIndex != null && i.selectedIndex !== '' ? i.selectedIndex : 0)}}" disabled="{{i.disabled}}" data-id="{{i.id}}" data-uikey="{{i.uiKey}}" data-path="{{i.valuePath}}" bindchange="handlePickerChange">
       <view class="a2ui-picker-box"><text>{{i.displayLabel || (i.options && i.options[i.selectedIndex] ? i.options[i.selectedIndex].label : (i.value || 'Please select'))}}</text></view>
     </picker>
   </view>
@@ -161,10 +173,10 @@ function generateTemplate(level, maxLevel = 4) {
   <view wx:elif="{{i.component === 'DateTimeInput'}}" class="a2ui-picker-wrap">
     <text class="a2ui-label">{{i.label || 'Date / Time'}}</text>
     <view class="a2ui-datetime-row">
-      <picker wx:if="{{i.enableDate !== false}}" mode="date" value="{{i.dateValue}}" disabled="{{i.disabled}}" data-id="{{i.id}}" data-path="{{i.valuePath}}" data-part="date" bindchange="handleDateTimeChange">
+      <picker wx:if="{{i.enableDate !== false}}" mode="date" value="{{i.dateValue}}" start="{{i.minDate || ''}}" end="{{i.maxDate || ''}}" disabled="{{i.disabled}}" data-id="{{i.id}}" data-path="{{i.valuePath}}" data-part="date" bindchange="handleDateTimeChange">
         <view class="a2ui-picker-box"><text>📅 {{i.dateValue || 'Select date'}}</text></view>
       </picker>
-      <picker wx:if="{{i.enableTime}}" mode="time" value="{{i.timeValue}}" disabled="{{i.disabled}}" data-id="{{i.id}}" data-path="{{i.valuePath}}" data-part="time" bindchange="handleDateTimeChange">
+      <picker wx:if="{{i.enableTime}}" mode="time" value="{{i.timeValue}}" start="{{i.minTime || ''}}" end="{{i.maxTime || ''}}" disabled="{{i.disabled}}" data-id="{{i.id}}" data-path="{{i.valuePath}}" data-part="time" bindchange="handleDateTimeChange">
         <view class="a2ui-picker-box"><text>🕒 {{i.timeValue || 'Select time'}}</text></view>
       </picker>
     </view>
@@ -228,12 +240,23 @@ function generateTemplate(level, maxLevel = 4) {
 
   <!-- 17. AudioPlayer -->
   <view wx:elif="{{i.component === 'AudioPlayer'}}" class="a2ui-audio-card">
-    <text class="a2ui-icon">🎵</text>
-    <text class="a2ui-text-body">{{i.title || i.name || 'Audio playback'}}</text>
+    <view
+      class="a2ui-audio-toggle {{uiState[i.uiKey + '_playing'] ? 'playing' : ''}}"
+      data-id="{{i.id}}"
+      data-url="{{i.url}}"
+      data-uikey="{{i.uiKey}}"
+      bindtap="onAudioToggle"
+    >
+      <text class="a2ui-audio-toggle-icon">{{uiState[i.uiKey + '_playing'] ? '⏸' : '▶'}}</text>
+    </view>
+    <view class="a2ui-audio-info">
+      <text class="a2ui-text-body a2ui-audio-title">{{i.description || i.title || i.name || 'Audio playback'}}</text>
+      <text class="a2ui-text-caption a2ui-audio-status">{{uiState[i.uiKey + '_playing'] ? 'Playing' : 'Paused'}}</text>
+    </view>
   </view>
 
   <!-- 18. Video -->
-  <video wx:elif="{{i.component === 'Video'}}" class="a2ui-video" src="{{i.url}}" poster="{{i.poster}}" controls="true" />
+  <video wx:elif="{{i.component === 'Video'}}" class="a2ui-video" src="{{i.url}}" poster="{{i.posterUrl || i.poster}}" controls="true" />
 
   <!-- 19. Custom Component (isCustom === true) -->
   <a2ui-node-slot 
@@ -242,8 +265,7 @@ function generateTemplate(level, maxLevel = 4) {
     surfaceId="{{surfaceId}}" 
     uiState="{{uiState}}" 
     scope="{{i.scopeData}}" 
-    bind:action="onCustomAction" 
-    bind:inputChange="onCustomInput" 
+    generic:a2ui-custom-node="a2ui-custom-node"
   />
 
   <!-- Fallback -->
@@ -252,6 +274,7 @@ function generateTemplate(level, maxLevel = 4) {
       ${childInvocation}
     </block>
   </view>
+  </block>
 </template>
 `;
 }
@@ -261,7 +284,37 @@ const header = `<!--
   Generator: scripts/generate-templates.js
 -->
 <wxs module="tools">
-module.exports = {};
+function filterOptions(options, query) {
+  if (!options || !options.length) return [];
+  if (!query) return options;
+  var q = ('' + query).trim().toLowerCase();
+  if (!q) return options;
+  var res = [];
+  for (var idx = 0; idx < options.length; idx++) {
+    var opt = options[idx];
+    var label = opt && opt.label !== undefined ? ('' + opt.label) : (opt && opt.value !== undefined ? ('' + opt.value) : ('' + opt));
+    var val = opt && opt.value !== undefined ? ('' + opt.value) : '';
+    if (label.toLowerCase().indexOf(q) !== -1 || val.toLowerCase().indexOf(q) !== -1) {
+      res.push(opt);
+    }
+  }
+  return res;
+}
+function selectedIndexForVisible(options, query, selectedValues) {
+  var visible = filterOptions(options, query);
+  if (!visible.length || !selectedValues || !selectedValues.length) return 0;
+  var target = '' + selectedValues[0];
+  for (var idx = 0; idx < visible.length; idx++) {
+    var opt = visible[idx];
+    var val = opt && opt.value !== undefined ? ('' + opt.value) : (opt && opt.label !== undefined ? ('' + opt.label) : ('' + opt));
+    if (val === target) return idx;
+  }
+  return 0;
+}
+module.exports = {
+  filterOptions: filterOptions,
+  selectedIndexForVisible: selectedIndexForVisible
+};
 </wxs>
 `;
 

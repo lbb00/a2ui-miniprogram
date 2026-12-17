@@ -1,4 +1,12 @@
 const { A2UIEngine } = require('../../core/engine');
+const { encodeUiKey, escapeUiStateSuffix } = require('../../core/pointer');
+const {
+  filterChoiceOptions,
+  findNodeById,
+  normalizeBooleanInput,
+  mergeChoiceMultiSelection,
+  computeDateTimeValue,
+} = require('../../core/a2ui-node-events-behavior');
 
 function isSameMessage(m1, m2) {
   if (m1 === m2) return true;
@@ -11,10 +19,167 @@ function isSameMessage(m1, m2) {
   }
 }
 
+function getNodeUiKey(node) {
+  if (!node || typeof node !== 'object') return 'def';
+  return node.uiKey || encodeUiKey(node.id);
+}
+
+function collectOverlayOpenProps(rootNode, out = new Map()) {
+  if (!rootNode || typeof rootNode !== 'object') return out;
+  if (rootNode.component === 'Modal' || rootNode.component === 'Dialog') {
+    out.set(getNodeUiKey(rootNode), rootNode.open);
+  }
+  if (Array.isArray(rootNode.children)) {
+    for (const child of rootNode.children) {
+      collectOverlayOpenProps(child, out);
+    }
+  }
+  if (rootNode.triggerNode) collectOverlayOpenProps(rootNode.triggerNode, out);
+  if (rootNode.contentNode) collectOverlayOpenProps(rootNode.contentNode, out);
+  return out;
+}
+
+function syncOverlayUiStateFromTrees(instance, oldTree, newTree, updates) {
+  const uiState = (instance && instance.data && instance.data.uiState) || null;
+  if (!uiState || !newTree) return uiState;
+  const newOverlays = collectOverlayOpenProps(newTree);
+  if (newOverlays.size === 0) return uiState;
+  const oldOverlays = collectOverlayOpenProps(oldTree);
+  let nextUiState = uiState;
+  for (const [key, newOpen] of newOverlays.entries()) {
+    const openKey = `${key}_open`;
+    if (!Object.prototype.hasOwnProperty.call(uiState, openKey)) continue;
+    const oldOpen = oldOverlays.get(key);
+    if (newOpen !== undefined && newOpen !== oldOpen) {
+      const nextVal = Boolean(newOpen);
+      updates[`uiState.${openKey}`] = nextVal;
+      if (nextUiState === uiState) {
+        nextUiState = Object.assign({}, uiState);
+      }
+      nextUiState[openKey] = nextVal;
+    }
+  }
+  return nextUiState;
+}
+
+function collectAudioPlayerUrls(rootNode, uiState = null, out = new Map()) {
+  if (!rootNode || typeof rootNode !== 'object' || rootNode.visible === false) return out;
+  const key = getNodeUiKey(rootNode);
+
+  if (uiState && uiState[`${key}_hidden`]) {
+    return out;
+  }
+  if (rootNode.component === 'Banner' && uiState && uiState[`${key}_dismissed`]) {
+    return out;
+  }
+
+  if (rootNode.component === 'AudioPlayer') {
+    out.set(key, rootNode.url || '');
+  }
+
+  if (rootNode.component === 'Modal' || rootNode.component === 'Dialog') {
+    const triggerNode = rootNode.triggerNode
+      || (rootNode.component === 'Modal' && !rootNode.contentNode && Array.isArray(rootNode.children) ? rootNode.children[0] : null);
+    if (triggerNode) {
+      collectAudioPlayerUrls(triggerNode, uiState, out);
+    }
+    const openKey = `${key}_open`;
+    const hasUiOpen = uiState && Object.prototype.hasOwnProperty.call(uiState, openKey);
+    const isOpen = hasUiOpen ? Boolean(uiState[openKey]) : Boolean(rootNode.open);
+    if (isOpen) {
+      if (rootNode.contentNode) {
+        collectAudioPlayerUrls(rootNode.contentNode, uiState, out);
+      }
+      if (Array.isArray(rootNode.children)) {
+        for (const child of rootNode.children) {
+          if (triggerNode && child === triggerNode) continue;
+          if (rootNode.contentNode && child === rootNode.contentNode) continue;
+          collectAudioPlayerUrls(child, uiState, out);
+        }
+      }
+    }
+    return out;
+  }
+
+  if (rootNode.component === 'Tabs' && Array.isArray(rootNode.children)) {
+    const rawIdx = uiState && uiState[key] !== undefined && uiState[key] !== null
+      ? Number(uiState[key])
+      : (rootNode.activeTab || 0);
+    const activeTab = rootNode.children[rawIdx];
+    if (activeTab) {
+      collectAudioPlayerUrls(activeTab, uiState, out);
+    }
+    return out;
+  }
+
+  if (Array.isArray(rootNode.children)) {
+    for (const child of rootNode.children) {
+      collectAudioPlayerUrls(child, uiState, out);
+    }
+  }
+  if (rootNode.triggerNode) collectAudioPlayerUrls(rootNode.triggerNode, uiState, out);
+  if (rootNode.contentNode) collectAudioPlayerUrls(rootNode.contentNode, uiState, out);
+  return out;
+}
+
+function bumpSessionEpoch(instance) {
+  if (!instance) return 0;
+  instance._sessionEpoch = (instance._sessionEpoch || 0) + 1;
+  instance._renderGen = (instance._renderGen || 0) + 1;
+  return instance._sessionEpoch;
+}
+
+function cancelPendingFrameRender(instance) {
+  if (!instance) return;
+  instance._pendingRenderTask = null;
+  instance._isFrameRenderScheduled = false;
+  instance._frameTickId = (instance._frameTickId || 0) + 1;
+}
+
+function stopAndDestroyAudioEntry(instance, key, entry, uiResetMap) {
+  if (!entry) return;
+  entry.active = false;
+  const ctx = entry.ctx ? entry.ctx : entry;
+  if (ctx) {
+    try {
+      if (typeof ctx.stop === 'function') ctx.stop();
+    } catch (_) {}
+    try {
+      if (typeof ctx.destroy === 'function') ctx.destroy();
+    } catch (_) {}
+  }
+  if (instance && instance._audioContexts) {
+    instance._audioContexts.delete(key);
+  }
+  const stateKey = entry.stateKey || `${key}_playing`;
+  if (uiResetMap && instance && instance.data && instance.data.uiState && instance.data.uiState[stateKey]) {
+    uiResetMap[`uiState.${stateKey}`] = false;
+  }
+}
+
+function destroyAudioContexts(instance, uiResetMap = null) {
+  if (!instance || !instance._audioContexts) return;
+  for (const [key, entry] of Array.from(instance._audioContexts.entries())) {
+    stopAndDestroyAudioEntry(instance, key, entry, uiResetMap);
+  }
+  instance._audioContexts.clear();
+}
+
+function reconcileAudioContexts(instance, newTree, uiResetMap = null, uiStateOverride = null) {
+  if (!instance || !instance._audioContexts || instance._audioContexts.size === 0) return;
+  const effectiveUiState = uiStateOverride || (instance.data && instance.data.uiState) || null;
+  const activeAudioUrls = collectAudioPlayerUrls(newTree, effectiveUiState);
+  for (const [key, entry] of Array.from(instance._audioContexts.entries())) {
+    if (!activeAudioUrls.has(key) || activeAudioUrls.get(key) !== (entry.url || '')) {
+      stopAndDestroyAudioEntry(instance, key, entry, uiResetMap);
+    }
+  }
+}
+
 Component({
   options: {
     multipleSlots: true,
-    styleIsolation: 'apply-shared',
+    styleIsolation: 'shared',
   },
 
   properties: {
@@ -23,8 +188,12 @@ Component({
       value: '',
       observer(newVal, oldVal) {
         if (newVal !== oldVal) {
+          bumpSessionEpoch(this);
+          cancelPendingFrameRender(this);
+          destroyAudioContexts(this);
           this.setData({ uiState: {} });
           if (this.internalEngine) {
+            this._detachEngine();
             this.internalEngine.destroy();
             this.internalEngine = null;
             this.processedMsgCount = 0;
@@ -44,6 +213,8 @@ Component({
       type: Object,
       value: null,
       observer(newVal) {
+        this._renderGen = (this._renderGen || 0) + 1;
+        cancelPendingFrameRender(this);
         const oldTree = this.data.localRenderTree;
         this._applyTreeUpdate(oldTree, newVal, this.data.surfaceId);
       },
@@ -122,13 +293,11 @@ Component({
     },
     detached() {
       this._isUnmounted = true;
-      // Unsubscribe engine listeners on teardown to prevent leaks and double triggers (CR-M1)
-      if (this._isFrameRenderScheduled) {
-        this._pendingRenderTask = null;
-        this._isFrameRenderScheduled = false;
-      }
+      bumpSessionEpoch(this);
+      cancelPendingFrameRender(this);
       this._currentActiveInputId = null;
       this._lastUserInputValue = undefined;
+      destroyAudioContexts(this);
       if (this._engineUnsubs) {
         this._engineUnsubs.forEach((unsub) => {
           try { unsub(); } catch (_) {}
@@ -146,42 +315,109 @@ Component({
   },
 
   methods: {
+    _bumpSessionEpoch() {
+      return bumpSessionEpoch(this);
+    },
+
+    _cancelPendingFrameRender() {
+      cancelPendingFrameRender(this);
+    },
+
+    _detachEngine() {
+      this._engineGen = (this._engineGen || 0) + 1;
+      if (this._engineUnsubs) {
+        this._engineUnsubs.forEach((unsub) => {
+          try { unsub(); } catch (_) {}
+        });
+        this._engineUnsubs = [];
+      }
+      this._hasOutboundSubscription = false;
+    },
+
+    _attachEngine(engineInstance) {
+      this._detachEngine();
+      bumpSessionEpoch(this);
+      cancelPendingFrameRender(this);
+      if (!engineInstance) return;
+
+      const attachedEngineGen = (this._engineGen = (this._engineGen || 0) + 1);
+      const unsubs = [];
+      if (typeof engineInstance.addOutboundListener === 'function') {
+        this._hasOutboundSubscription = true;
+        const unsubOut = engineInstance.addOutboundListener((outboundMsg) => {
+          if (this._isUnmounted || attachedEngineGen !== (this._engineGen || 0)) return;
+          this.triggerEvent('outbound', outboundMsg);
+          this.triggerEvent('a2uiEvent', outboundMsg);
+        });
+        if (typeof unsubOut === 'function') unsubs.push(unsubOut);
+      }
+      if (typeof engineInstance.addErrorListener === 'function') {
+        const unsubErr = engineInstance.addErrorListener((errorMsg) => {
+          if (this._isUnmounted || attachedEngineGen !== (this._engineGen || 0)) return;
+          this.triggerEvent('error', errorMsg);
+        });
+        if (typeof unsubErr === 'function') unsubs.push(unsubErr);
+      }
+      if (typeof engineInstance.subscribe === 'function') {
+        const unsubTree = engineInstance.subscribe((sId, _newTree) => {
+          if (this._isUnmounted || attachedEngineGen !== (this._engineGen || 0)) return;
+          if ((sId === this.data.surfaceId || !this.data.surfaceId) && !this._isHandlingInput) {
+            this._scheduleSurfaceRefresh(sId || this.data.surfaceId, engineInstance, this._sessionEpoch || 0);
+          }
+        });
+        if (typeof unsubTree === 'function') unsubs.push(unsubTree);
+      }
+      this._engineUnsubs = unsubs;
+    },
+
+    _scheduleSurfaceRefresh(targetSurfaceId, expectedEngine, expectedEpoch) {
+      const scheduledGen = (this._renderGen = (this._renderGen || 0) + 1);
+      this._scheduleFrameRender(() => {
+        if (this._isUnmounted || this._isHandlingInput) return;
+        if (expectedEpoch !== (this._sessionEpoch || 0)) return;
+        if (scheduledGen !== (this._renderGen || 0)) return;
+        const currentEngine = this.engine || this.internalEngine;
+        if (!currentEngine || currentEngine !== expectedEngine) return;
+        const sid = this.data.surfaceId || targetSurfaceId;
+        if (!sid) return;
+        const liveTree = currentEngine.getRenderTree(sid);
+        this._applyTreeUpdate(this.data.localRenderTree, liveTree, sid);
+      });
+    },
+
     _initInternalEngine() {
       this.internalEngine = new A2UIEngine();
-      this.internalEngine.addOutboundListener((outboundMsg) => {
-        this.triggerEvent('outbound', outboundMsg);
-        this.triggerEvent('a2uiEvent', outboundMsg);
-      });
-      this.internalEngine.addErrorListener((errorMsg) => {
-        this.triggerEvent('error', errorMsg);
-      });
+      this._attachEngine(this.internalEngine);
       this.processedMsgCount = 0;
       this.firstMsgSnapshot = null;
     },
 
     _scheduleFrameRender(task) {
       if (this._isUnmounted) return;
-      this._pendingRenderTask = task;
+      const scheduledEpoch = (this._sessionEpoch || 0);
+      this._pendingRenderTask = { fn: task, epoch: scheduledEpoch };
       if (this._isFrameRenderScheduled) {
         return;
       }
       this._isFrameRenderScheduled = true;
+      const tickId = (this._frameTickId = (this._frameTickId || 0) + 1);
       const nextTick = (typeof wx !== 'undefined' && typeof wx.nextTick === 'function')
         ? wx.nextTick
         : (fn) => setTimeout(fn, 16);
 
       nextTick(() => {
-        if (this._isUnmounted) {
-          this._isFrameRenderScheduled = false;
-          this._pendingRenderTask = null;
+        if (this._frameTickId !== tickId) {
           return;
         }
         this._isFrameRenderScheduled = false;
         const pending = this._pendingRenderTask;
         this._pendingRenderTask = null;
-        if (typeof pending === 'function') {
+        if (this._isUnmounted || !pending || pending.epoch !== (this._sessionEpoch || 0)) {
+          return;
+        }
+        if (typeof pending.fn === 'function') {
           try {
-            pending();
+            pending.fn();
           } catch (err) {
             console.error('[A2UI] Frame render task execution failed:', err);
           }
@@ -204,6 +440,7 @@ Component({
 
       if (!newTree) {
         const resetData = { localRenderTree: null };
+        destroyAudioContexts(this, resetData);
         if (this.data.surfaceThemeStyle) resetData.surfaceThemeStyle = '';
         this.setData(resetData, () => {
           if (targetSurfaceId) this.triggerEvent('rendered', { surfaceId: targetSurfaceId });
@@ -211,12 +448,17 @@ Component({
         return;
       }
 
+      const audioUiResets = {};
+      const syncedUiState = syncOverlayUiStateFromTrees(this, oldTree, newTree, audioUiResets);
+      reconcileAudioContexts(this, newTree, audioUiResets, syncedUiState);
+
       if (oldTree && typeof oldTree === 'object' && engine && typeof engine.computeTreePatches === 'function') {
         const patchOpts = Object.assign(
           { activeComponentId: this._currentActiveInputId },
           updateOptions
         );
         const patches = engine.computeTreePatches(oldTree, newTree, 'localRenderTree', patchOpts);
+        Object.assign(patches, audioUiResets);
         if (surfaceThemeStyle && this.data.surfaceThemeStyle !== surfaceThemeStyle) {
           patches.surfaceThemeStyle = surfaceThemeStyle;
         } else if (!surfaceThemeStyle && this.data.surfaceThemeStyle) {
@@ -236,7 +478,7 @@ Component({
         }
       }
 
-      const updateData = { localRenderTree: newTree };
+      const updateData = Object.assign({ localRenderTree: newTree }, audioUiResets);
       if (surfaceThemeStyle) {
         updateData.surfaceThemeStyle = surfaceThemeStyle;
       }
@@ -272,11 +514,7 @@ Component({
           targetSurfaceId = Array.from(this.internalEngine.surfaces.keys())[0];
         }
         if (targetSurfaceId) {
-          this._scheduleFrameRender(() => {
-            if (!this.internalEngine) return;
-            const tree = this.internalEngine.getRenderTree(targetSurfaceId);
-            this._applyTreeUpdate(this.data.localRenderTree, tree, targetSurfaceId);
-          });
+          this._scheduleSurfaceRefresh(targetSurfaceId, this.internalEngine, this._sessionEpoch || 0);
         }
       } else {
         this.clear();
@@ -284,63 +522,34 @@ Component({
     },
 
     setEngine(engine) {
-      // Clean up previous engine listener subscriptions (CR-M1)
-      if (this._engineUnsubs) {
-        this._engineUnsubs.forEach((unsub) => {
-          try { unsub(); } catch (_) {}
-        });
-        this._engineUnsubs = [];
-      }
+      this._detachEngine();
       this.engine = engine;
       if (this.engine) {
-        this._engineUnsubs = [];
-        if (typeof this.engine.addOutboundListener === 'function') {
-          const unsubOut = this.engine.addOutboundListener((outboundMsg) => {
-            if (this._lastDispatchedMsg !== outboundMsg) {
-              this.triggerEvent('outbound', outboundMsg);
-              this.triggerEvent('a2uiEvent', outboundMsg);
-            }
-          });
-          if (typeof unsubOut === 'function') this._engineUnsubs.push(unsubOut);
-        }
-        if (typeof this.engine.addErrorListener === 'function') {
-          const unsubErr = this.engine.addErrorListener((errorMsg) => {
-            this.triggerEvent('error', errorMsg);
-          });
-          if (typeof unsubErr === 'function') this._engineUnsubs.push(unsubErr);
-        }
-        if (typeof this.engine.subscribe === 'function') {
-          const unsubTree = this.engine.subscribe((sId, newTree) => {
-            // Frame batching on external engine stream; targeted differential refresh on controlled input (CR-M2)
-            if ((sId === this.data.surfaceId || !this.data.surfaceId) && !this._isHandlingInput) {
-              this._scheduleFrameRender(() => {
-                if (!this._isHandlingInput) {
-                  this._applyTreeUpdate(this.data.localRenderTree, newTree, sId || this.data.surfaceId);
-                }
-              });
-            }
-          });
-          if (typeof unsubTree === 'function') this._engineUnsubs.push(unsubTree);
-        }
+        this._attachEngine(this.engine);
         if (this.data.surfaceId) {
           const tree = this.engine.getRenderTree(this.data.surfaceId);
           this._applyTreeUpdate(this.data.localRenderTree, tree, this.data.surfaceId);
         }
+      } else {
+        bumpSessionEpoch(this);
+        cancelPendingFrameRender(this);
       }
     },
 
     setRenderTree(tree) {
+      this._renderGen = (this._renderGen || 0) + 1;
+      cancelPendingFrameRender(this);
       this._applyTreeUpdate(this.data.localRenderTree, tree, this.data.surfaceId);
     },
 
     clear(keepExternalEngine = false) {
-      if (this._isFrameRenderScheduled) {
-        this._pendingRenderTask = null;
-        this._isFrameRenderScheduled = false;
-      }
+      bumpSessionEpoch(this);
+      cancelPendingFrameRender(this);
       this._currentActiveInputId = null;
       this._lastUserInputValue = undefined;
+      destroyAudioContexts(this);
       if (!keepExternalEngine) {
+        this._engineGen = (this._engineGen || 0) + 1;
         if (this._engineUnsubs) {
           this._engineUnsubs.forEach((unsub) => {
             try { unsub(); } catch (_) {}
@@ -379,30 +588,7 @@ Component({
     },
 
     findNodeById(root, id) {
-      if (!root || !id) return null;
-      if (Array.isArray(root)) {
-        for (const item of root) {
-          const found = this.findNodeById(item, id);
-          if (found) return found;
-        }
-        return null;
-      }
-      if (root.id === id) return root;
-      if (root.children && Array.isArray(root.children)) {
-        for (const child of root.children) {
-          const found = this.findNodeById(child, id);
-          if (found) return found;
-        }
-      }
-      if (root.triggerNode) {
-        const found = this.findNodeById(root.triggerNode, id);
-        if (found) return found;
-      }
-      if (root.contentNode) {
-        const found = this.findNodeById(root.contentNode, id);
-        if (found) return found;
-      }
-      return null;
+      return findNodeById(root, id);
     },
 
     handleTap(e) {
@@ -415,77 +601,172 @@ Component({
       this.dispatchTapEvent(componentId);
     },
 
-    dispatchTapEvent(componentId) {
+    dispatchTapEvent(componentId, customContext = null, actionOverride = null) {
       const engine = this.engine || this.internalEngine;
       const surfaceId = this.data.surfaceId || (engine && engine.surfaces && engine.surfaces.size > 0 ? Array.from(engine.surfaces.keys())[0] : '');
 
-      let eventMessage = null;
-      if (engine && typeof engine.createActionMessage === 'function') {
-        eventMessage = engine.createActionMessage(surfaceId, componentId);
-      }
-
-      // Do not emit unparsed or malformed action without engine, report standard error (CR-M4)
-      if (!eventMessage) {
-        if (!engine) {
-          const err = {
-            code: 'EXECUTION_ERROR',
-            surfaceId: surfaceId || 'unknown',
-            path: `/${componentId}`,
-            message: 'A2UIEngine instance is required to resolve and dispatch action',
-          };
-          this.triggerEvent('error', { version: 'v1.0', error: err });
-          console.error(`[A2UI] dispatchTapEvent failed: ${err.message}`);
-        }
+      if (!engine) {
+        const err = {
+          code: 'EXECUTION_ERROR',
+          surfaceId: surfaceId || 'unknown',
+          path: `/${componentId}`,
+          message: 'A2UIEngine instance is required to resolve and dispatch action',
+        };
+        this.triggerEvent('error', { version: 'v1.0', error: err });
+        console.error(`[A2UI] dispatchTapEvent failed: ${err.message}`);
         return;
       }
 
-      this._lastDispatchedMsg = eventMessage;
-      if (engine && typeof engine.dispatchOutbound === 'function') {
-        engine.dispatchOutbound(eventMessage);
+      const node = findNodeById(this.data.localRenderTree, componentId);
+      const effectiveAction = actionOverride || (node && node.action) || null;
+
+      const publishOutbound = (outbound, extra = {}, seenSet = null) => {
+        if (!seenSet || !seenSet.has(outbound)) {
+          if (typeof engine.dispatchOutbound === 'function') {
+            engine.dispatchOutbound(outbound);
+          }
+          if (!this._hasOutboundSubscription) {
+            this.triggerEvent('outbound', outbound);
+            this.triggerEvent('a2uiEvent', outbound);
+          }
+        }
+        this.triggerEvent('action', Object.assign({
+          surfaceId,
+          componentId,
+          action: outbound.action || effectiveAction,
+          eventMessage: outbound,
+        }, extra));
+      };
+
+      const emitLegacyAction = () => {
+        const eventMessage = typeof engine.createActionMessage === 'function'
+          ? engine.createActionMessage(surfaceId, componentId, customContext, actionOverride)
+          : null;
+        if (eventMessage) {
+          publishOutbound(eventMessage);
+        }
+      };
+
+      const handleActionResult = (actionRes, seenSet = null) => {
+        if (!actionRes) {
+          return Boolean(effectiveAction && effectiveAction.functionCall);
+        }
+        if (actionRes.handled === false) {
+          return false;
+        }
+        if (actionRes.handled) {
+          const extra = actionRes.result !== undefined ? { result: actionRes.result } : {};
+          if (actionRes.outbound) {
+            publishOutbound(actionRes.outbound, extra, seenSet);
+          } else {
+            this.triggerEvent('action', Object.assign({
+              surfaceId,
+              componentId,
+              action: effectiveAction,
+            }, extra));
+          }
+          return true;
+        }
+        if (actionRes.type === 'functionCall') {
+          this.triggerEvent('action', {
+            surfaceId,
+            componentId,
+            action: effectiveAction,
+            functionName: actionRes.functionName,
+            result: actionRes.result,
+          });
+          return true;
+        }
+        if (actionRes.action || actionRes.renderer_to_agent || actionRes.event) {
+          publishOutbound(actionRes, {}, seenSet);
+          return true;
+        }
+        return false;
+      };
+
+      if (typeof engine.executeAction === 'function') {
+        const callEpoch = (this._sessionEpoch || 0);
+        const seenOutbounds = new Set();
+        const unsubSeen = typeof engine.addOutboundListener === 'function'
+          ? engine.addOutboundListener((msg) => seenOutbounds.add(msg))
+          : null;
+        let execResult = null;
+        let threwSync = false;
+        try {
+          execResult = actionOverride
+            ? engine.executeAction(surfaceId, componentId, customContext, actionOverride)
+            : engine.executeAction(surfaceId, componentId, customContext);
+        } catch (err) {
+          threwSync = true;
+          if (unsubSeen) {
+            try { unsubSeen(); } catch (_) {}
+          }
+          this.triggerEvent('error', {
+            version: 'v1.0',
+            error: {
+              code: 'EXECUTION_ERROR',
+              surfaceId: surfaceId || 'unknown',
+              path: `/${componentId}`,
+              message: err && err.message ? err.message : String(err),
+            },
+          });
+          return;
+        }
+        if (!threwSync && execResult && typeof execResult.then === 'function') {
+          const isCallCurrent = () => (
+            !this._isUnmounted
+            && callEpoch === (this._sessionEpoch || 0)
+            && (this.engine || this.internalEngine) === engine
+          );
+          execResult
+            .then((resolved) => {
+              if (!isCallCurrent()) return;
+              if (!handleActionResult(resolved, seenOutbounds)) {
+                emitLegacyAction();
+              }
+            })
+            .catch((err) => {
+              if (!isCallCurrent()) return;
+              this.triggerEvent('error', {
+                version: 'v1.0',
+                error: {
+                  code: 'EXECUTION_ERROR',
+                  surfaceId: surfaceId || 'unknown',
+                  path: `/${componentId}`,
+                  message: err && err.message ? err.message : String(err),
+                },
+              });
+            })
+            .finally(() => {
+              if (unsubSeen) {
+                try { unsubSeen(); } catch (_) {}
+              }
+            });
+          return;
+        }
+        if (unsubSeen) {
+          try { unsubSeen(); } catch (_) {}
+        }
+        if (handleActionResult(execResult, seenOutbounds)) {
+          return;
+        }
       }
-      this.triggerEvent('a2uiEvent', eventMessage);
-      this.triggerEvent('action', {
-        surfaceId,
-        componentId,
-        action: eventMessage.action,
-        eventMessage,
-      });
+
+      emitLegacyAction();
     },
 
     handleInput(e) {
-      const { id, path, kind } = e.currentTarget.dataset;
-      this._currentActiveInputId = id;
+      const { id, path, kind, uikey } = e.currentTarget.dataset;
       let value = e.detail.value;
       if (kind === 'bool') {
-        if (Array.isArray(value)) {
-          value = value.length > 0;
-        } else if (typeof value === 'string') {
-          const s = value.trim().toLowerCase();
-          value = !(s === 'false' || s === '0' || s === 'off' || s === 'no' || s === '');
-        } else {
-          value = Boolean(value);
-        }
+        this._currentActiveInputId = null;
+        value = normalizeBooleanInput(value);
       } else if (kind === 'choice-multi') {
-        // ChoicePicker multi-select: cast string values back to original option types
-        const rawArray = Array.isArray(value) ? value : (value != null && value !== '' ? [value] : []);
-        const node = this.findNodeById(this.data.localRenderTree, id);
-        if (node && Array.isArray(node.options)) {
-          value = rawArray.map((strVal) => {
-            const matchedOpt = node.options.find((opt) => {
-              const optVal = (typeof opt === 'object' && opt !== null)
-                ? (opt.value !== undefined ? opt.value : opt.label)
-                : opt;
-              return String(optVal) === String(strVal);
-            });
-            return matchedOpt !== undefined
-              ? ((typeof matchedOpt === 'object' && matchedOpt !== null)
-                  ? (matchedOpt.value !== undefined ? matchedOpt.value : matchedOpt.label)
-                  : matchedOpt)
-              : strVal;
-          });
-        } else {
-          value = rawArray;
-        }
+        this._currentActiveInputId = null;
+        const node = findNodeById(this.data.localRenderTree, id);
+        value = mergeChoiceMultiSelection(node, value, this.data && this.data.uiState, uikey);
+      } else {
+        this._currentActiveInputId = id;
       }
       this.dispatchInputEvent(id, path, value);
     },
@@ -495,7 +776,7 @@ Component({
         || (e.detail && e.detail.componentId);
       if (componentId) {
         this._currentActiveInputId = componentId;
-        const node = typeof this.findNodeById === 'function' ? this.findNodeById(this.data.localRenderTree, componentId) : null;
+        const node = findNodeById(this.data.localRenderTree, componentId);
         this._lastUserInputValue = node ? node.value : undefined;
       }
     },
@@ -507,24 +788,39 @@ Component({
 
     // ChoicePicker selection change (CR-2 & L1: uniform array structure)
     handlePickerChange(e) {
-      const { id, path } = e.currentTarget.dataset;
+      const { id, path, uikey } = e.currentTarget.dataset;
       const index = Number(e.detail.value);
-      const node = this.findNodeById(this.data.localRenderTree, id);
+      const node = findNodeById(this.data.localRenderTree, id);
       let value = [index];
-      if (node && Array.isArray(node.options) && node.options[index]) {
-        const opt = node.options[index];
-        const optVal = (typeof opt === 'object' && opt !== null)
-          ? (opt.value !== undefined ? opt.value : opt.label)
-          : opt;
-        value = [optVal];
+      if (node && Array.isArray(node.options)) {
+        const key = this._safeKey(id, uikey || node.uiKey);
+        const query = node.filterable && this.data.uiState ? this.data.uiState[`${key}_filter`] : '';
+        const visibleOptions = node.filterable ? filterChoiceOptions(node.options, query) : node.options;
+        const opt = visibleOptions[index];
+        if (opt !== undefined) {
+          const optVal = (typeof opt === 'object' && opt !== null)
+            ? (opt.value !== undefined ? opt.value : opt.label)
+            : opt;
+          value = [optVal];
+        }
       }
       this.dispatchInputEvent(id, path, value);
+    },
+
+    onChoiceFilterInput(e) {
+      if (this._isUnmounted) return;
+      const dataset = (e && e.currentTarget && e.currentTarget.dataset) || {};
+      const key = this._safeKey(dataset.id, dataset.uikey);
+      const value = (e && e.detail && e.detail.value !== undefined) ? String(e.detail.value) : '';
+      this.setData({
+        [`uiState.${key}_filter`]: value,
+      });
     },
 
     // ChoicePicker Chips single/multiple choice click (L2 & CR: restore original option type)
     onChipSelect(e) {
       const { id, path, val } = e.currentTarget.dataset;
-      const node = this.findNodeById(this.data.localRenderTree, id);
+      const node = findNodeById(this.data.localRenderTree, id);
       if (node && node.disabled) return;
       let matchedVal = val;
       if (node && Array.isArray(node.options)) {
@@ -566,6 +862,20 @@ Component({
     onCustomAction(e) {
       const detail = e.detail || {};
       const componentId = detail.componentId;
+      if (detail.localOnly) {
+        if (detail.action) {
+          this.triggerEvent('action', {
+            surfaceId: this.data.surfaceId,
+            componentId,
+            action: detail.action,
+          });
+        }
+        return;
+      }
+      if (componentId && (detail.useComponentAction || detail.actionOverride || !detail.action)) {
+        this.dispatchTapEvent(componentId, detail.customContext || null, detail.actionOverride || null);
+        return;
+      }
       if (detail.action) {
         const engine = this.engine || this.internalEngine;
         const surfaceId = this.data.surfaceId;
@@ -582,15 +892,16 @@ Component({
         if (engine && typeof engine.dispatchOutbound === 'function') {
           engine.dispatchOutbound(outboundMsg);
         }
-        this.triggerEvent('a2uiEvent', outboundMsg);
+        if (!this._hasOutboundSubscription) {
+          this.triggerEvent('outbound', outboundMsg);
+          this.triggerEvent('a2uiEvent', outboundMsg);
+        }
         this.triggerEvent('action', {
           surfaceId,
           componentId,
           action: outboundMsg.action || (outboundMsg.renderer_to_agent && outboundMsg.renderer_to_agent.action),
           eventMessage: outboundMsg,
         });
-      } else if (componentId) {
-        this.dispatchTapEvent(componentId);
       }
     },
 
@@ -602,55 +913,92 @@ Component({
       }
     },
 
-    // Custom extension component local UI state update
+    // Custom extension component local UI state update & deep layer state relay
     onCustomUIStateChange(e) {
-      const { key, value } = e.detail || {};
-      if (key) {
-        this.setData({ [`uiState.${key}`]: value });
+      if (this._isUnmounted) return;
+      const detail = (e && e.detail) || {};
+      if (detail.kind === 'audioToggle') {
+        this._toggleAudio(detail.id, detail.url, detail.uikey);
+        return;
       }
+      if (detail.kind === 'choiceFilter') {
+        const key = this._safeKey(detail.id, detail.uikey);
+        const value = detail.value !== undefined ? String(detail.value) : '';
+        this._updateUiStateWithAudioReconcile(`${key}_filter`, value);
+        return;
+      }
+      const { key, value } = detail;
+      if (key && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
+        this._updateUiStateWithAudioReconcile(key, value);
+      }
+    },
+
+    onAudioToggle(e) {
+      const dataset = (e && e.currentTarget && e.currentTarget.dataset) || {};
+      this._toggleAudio(dataset.id, dataset.url, dataset.uikey);
+    },
+
+    _toggleAudio(id, url, uikey) {
+      if (this._isUnmounted) return;
+      const key = this._safeKey(id, uikey);
+      const stateKey = `${key}_playing`;
+      const currentlyPlaying = Boolean(this.data.uiState && this.data.uiState[stateKey]);
+      const nextPlaying = !currentlyPlaying;
+
+      if (typeof wx !== 'undefined' && typeof wx.createInnerAudioContext === 'function') {
+        if (!this._audioContexts) {
+          this._audioContexts = new Map();
+        }
+        let entry = this._audioContexts.get(key);
+        const targetUrl = url || '';
+        if (entry && (entry.url || '') !== targetUrl) {
+          stopAndDestroyAudioEntry(this, key, entry);
+          entry = null;
+        }
+        if (!entry) {
+          const ctx = wx.createInnerAudioContext();
+          if (targetUrl) {
+            ctx.src = targetUrl;
+          }
+          entry = { ctx, url: targetUrl, stateKey, active: true };
+          const stopUi = () => {
+            if (this._isUnmounted || !entry.active) return;
+            if (!this._audioContexts || this._audioContexts.get(key) !== entry) return;
+            this.setData({ [`uiState.${stateKey}`]: false });
+          };
+          if (typeof ctx.onEnded === 'function') ctx.onEnded(stopUi);
+          if (typeof ctx.onError === 'function') ctx.onError(stopUi);
+          if (typeof ctx.onStop === 'function') ctx.onStop(stopUi);
+          this._audioContexts.set(key, entry);
+        }
+
+        if (nextPlaying) {
+          if (targetUrl && !entry.ctx.src) {
+            entry.ctx.src = targetUrl;
+          }
+          if (typeof entry.ctx.play === 'function') {
+            entry.ctx.play();
+          }
+        } else {
+          if (typeof entry.ctx.pause === 'function') {
+            entry.ctx.pause();
+          } else if (typeof entry.ctx.stop === 'function') {
+            entry.ctx.stop();
+          }
+        }
+      }
+
+      this.setData({
+        [`uiState.${stateKey}`]: nextPlaying,
+      });
     },
 
     // DateTimeInput change (CR-3 & M5: full support for enableDate and enableTime and UTC ISO roundtrip)
     handleDateTimeChange(e) {
       const { id, path, part } = e.currentTarget.dataset;
       const newVal = e.detail.value;
-      const node = this.findNodeById(this.data.localRenderTree, id);
-
-      let datePart = node ? (node.dateValue || '') : '';
-      let timePart = node ? (node.timeValue || '') : '';
-
-      if (part === 'date') {
-        datePart = newVal;
-      } else if (part === 'time') {
-        timePart = newVal;
-      }
-
-      let finalValue = '';
-      const enableDate = node ? node.enableDate !== false : true;
-      const enableTime = node ? Boolean(node.enableTime) : false;
-
-      if (enableDate && enableTime) {
-        const now = new Date();
-        const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-        const d = datePart || localToday;
-        const t = timePart || '00:00';
-        const s = (node && node.timeSec) ? node.timeSec : '00';
-        if (node && node.isIso !== false) {
-          // Convert local time back to standard ISO 8601 UTC string (M5)
-          const localDt = new Date(`${d}T${t.length === 5 ? t : t.slice(0, 5)}:${s}`);
-          if (!isNaN(localDt.getTime())) {
-            finalValue = localDt.toISOString();
-          } else {
-            finalValue = `${d}T${t}:${s}Z`;
-          }
-        } else {
-          finalValue = `${d}T${t}:${s}`;
-        }
-      } else if (enableTime) {
-        finalValue = timePart;
-      } else {
-        finalValue = datePart;
-      }
+      const node = findNodeById(this.data.localRenderTree, id);
+      const finalValue = computeDateTimeValue(node, part, newVal);
 
       // Do not mutate oldTree in-place (node.dateValue = ...), otherwise computeTreePatches will skip update (H1)
 
@@ -658,20 +1006,24 @@ Component({
     },
 
     onDeepNodeInput(e) {
-      const { componentId, path, value } = e.detail;
-      this._currentActiveInputId = componentId;
+      const { componentId, path, value, resolved, kind } = e.detail;
+      if (kind === 'bool' || kind === 'choice-multi') {
+        this._currentActiveInputId = null;
+      }
       let finalValue = value;
       // Fallback: if deep node passes unresolved index, resolve using top-level render tree (H3)
-      const isIndex = typeof value === 'number' || (Array.isArray(value) && value.length === 1 && typeof value[0] === 'number');
-      if (isIndex) {
-        const rawIdx = typeof value === 'number' ? value : value[0];
-        const node = this.findNodeById(this.data.localRenderTree, componentId);
-        if (node && Array.isArray(node.options) && node.options[rawIdx]) {
-          const opt = node.options[rawIdx];
-          const optVal = (typeof opt === 'object' && opt !== null)
-            ? (opt.value !== undefined ? opt.value : opt.label)
-            : opt;
-          finalValue = [optVal];
+      if (!resolved) {
+        const isIndex = typeof value === 'number' || (Array.isArray(value) && value.length === 1 && typeof value[0] === 'number');
+        if (isIndex) {
+          const rawIdx = typeof value === 'number' ? value : value[0];
+          const node = findNodeById(this.data.localRenderTree, componentId);
+          if (node && Array.isArray(node.options) && rawIdx >= 0 && rawIdx < node.options.length && node.options[rawIdx] !== undefined) {
+            const opt = node.options[rawIdx];
+            const optVal = (typeof opt === 'object' && opt !== null)
+              ? (opt.value !== undefined ? opt.value : opt.label)
+              : opt;
+            finalValue = [optVal];
+          }
         }
       }
       this.dispatchInputEvent(componentId, path, finalValue);
@@ -682,7 +1034,10 @@ Component({
       const surfaceId = this.data.surfaceId || (engine && engine.surfaces && engine.surfaces.size > 0 ? Array.from(engine.surfaces.keys())[0] : '');
       if (engine && path) {
         const oldTree = this.data.localRenderTree;
-        this._currentActiveInputId = componentId;
+        const targetNode = findNodeById(oldTree, componentId);
+        this._currentActiveInputId = (targetNode && targetNode.component !== 'TextField' && targetNode.component !== 'Search')
+          ? null
+          : componentId;
         this._lastUserInputValue = value;
         this._isHandlingInput = true;
         try {
@@ -690,19 +1045,30 @@ Component({
         } finally {
           this._isHandlingInput = false;
         }
+        this._renderGen = (this._renderGen || 0) + 1;
+        cancelPendingFrameRender(this);
         const newTree = engine.getRenderTree(surfaceId);
+
+        const audioUiResets = {};
+        if (newTree) {
+          const syncedUiState = syncOverlayUiStateFromTrees(this, oldTree, newTree, audioUiResets);
+          reconcileAudioContexts(this, newTree, audioUiResets, syncedUiState);
+        } else {
+          destroyAudioContexts(this, audioUiResets);
+        }
 
         // Targeted differential refresh: compute patches to prevent cursor jumping on controlled inputs (CR-M2)
         if (oldTree && newTree && typeof engine.computeTreePatches === 'function') {
           const patches = engine.computeTreePatches(oldTree, newTree, 'localRenderTree', {
-            activeComponentId: componentId,
+            activeComponentId: this._currentActiveInputId,
           });
+          Object.assign(patches, audioUiResets);
           if (Object.keys(patches).length > 0) {
             this.setData(patches);
           }
           this.data.localRenderTree = newTree;
         } else {
-          this.setData({ localRenderTree: newTree || null });
+          this.setData(Object.assign({ localRenderTree: newTree || null }, audioUiResets));
         }
       }
 
@@ -718,24 +1084,29 @@ Component({
     _safeKey(id, uikey) {
       if (uikey) return String(uikey);
       if (!id) return 'def';
-      return String(id).replace(/[^a-zA-Z0-9_]/g, '_');
+      return escapeUiStateSuffix(id).replace(/[^a-zA-Z0-9_]/g, '_');
+    },
+
+    _updateUiStateWithAudioReconcile(stateKey, stateVal) {
+      const updates = { [`uiState.${stateKey}`]: stateVal };
+      if (this.data.localRenderTree && this._audioContexts && this._audioContexts.size > 0) {
+        const nextUiState = Object.assign({}, (this.data && this.data.uiState) || {}, { [stateKey]: stateVal });
+        reconcileAudioContexts(this, this.data.localRenderTree, updates, nextUiState);
+      }
+      this.setData(updates);
     },
 
     // Tabs interaction and state control (CR-H6 / CR-L5)
     onTabTap(e) {
       const { id, idx, uikey } = e.currentTarget.dataset;
       const key = this._safeKey(id, uikey);
-      this.setData({
-        [`uiState.${key}`]: Number(idx),
-      });
+      this._updateUiStateWithAudioReconcile(key, Number(idx));
     },
 
     onDeepNodeTabTap(e) {
       const { id, idx, uikey } = e.detail;
       const key = this._safeKey(id, uikey);
-      this.setData({
-        [`uiState.${key}`]: Number(idx),
-      });
+      this._updateUiStateWithAudioReconcile(key, Number(idx));
     },
 
     // Modal interaction and state control (CR-H6 / CR-L5)
@@ -750,9 +1121,7 @@ Component({
     onModalClose(e) {
       const { id, uikey } = e.currentTarget.dataset;
       const key = this._safeKey(id, uikey);
-      this.setData({
-        [`uiState.${key}_open`]: false,
-      });
+      this._updateUiStateWithAudioReconcile(`${key}_open`, false);
     },
 
     onDeepNodeModalOpen(e) {
@@ -766,9 +1135,7 @@ Component({
     onDeepNodeModalClose(e) {
       const { id, uikey } = e.detail;
       const key = this._safeKey(id, uikey);
-      this.setData({
-        [`uiState.${key}_open`]: false,
-      });
+      this._updateUiStateWithAudioReconcile(`${key}_open`, false);
     },
 
     noop() {},

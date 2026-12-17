@@ -1,0 +1,12 @@
+{
+  "component": true,
+  "componentGenerics": {
+    "a2ui-custom-node": {
+      "default": "./a2ui-foundation-node"
+    }
+  },
+  "usingComponents": {
+    "a2ui-node-slot": "../a2ui-node-slot/a2ui-node-slot",
+    "a2ui-foundation-node": "./a2ui-foundation-node"
+  }
+}

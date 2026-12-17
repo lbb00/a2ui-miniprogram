@@ -1,0 +1,139 @@
+.custom-disp-root {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.custom-chart-card {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 24rpx;
+  border-radius: 20rpx;
+  background: var(--a2ui-color-surface, #ffffff);
+  border: 1px solid var(--a2ui-color-border, rgba(0, 0, 0, 0.08));
+}
+
+.custom-chart-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 20rpx;
+}
+
+.custom-chart-title {
+  font-size: 30rpx;
+  font-weight: 600;
+  color: var(--a2ui-color-on-surface, #1e293b);
+}
+
+.custom-chart-badge {
+  font-size: 20rpx;
+  padding: 4rpx 12rpx;
+  border-radius: 999rpx;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.custom-chart-empty {
+  padding: 48rpx 0;
+  text-align: center;
+  color: #94a3b8;
+  font-size: 26rpx;
+}
+
+.custom-bar-grid,
+.custom-line-grid {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12rpx;
+  height: 260rpx;
+  padding-top: 24rpx;
+}
+
+.custom-bar-col,
+.custom-line-col {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8rpx;
+}
+
+.custom-bar-col-active .custom-bar-fill,
+.custom-line-col-active .custom-line-dot {
+  box-shadow: 0 0 0 6rpx rgba(23, 119, 238, 0.22);
+}
+
+.custom-bar-val {
+  font-size: 20rpx;
+  color: #64748b;
+}
+
+.custom-bar-track {
+  width: 36rpx;
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  background: #f1f5f9;
+  border-radius: 10rpx;
+  overflow: hidden;
+}
+
+.custom-bar-fill {
+  width: 100%;
+  border-radius: 10rpx 10rpx 0 0;
+  transition: height 0.2s ease;
+}
+
+.custom-line-stage {
+  position: relative;
+  width: 100%;
+  flex: 1;
+  display: flex;
+  justify-content: center;
+}
+
+.custom-line-guide {
+  position: absolute;
+  bottom: 0;
+  width: 2rpx;
+  background: #e2e8f0;
+}
+
+.custom-line-dot {
+  position: absolute;
+  width: 18rpx;
+  height: 18rpx;
+  border-radius: 50%;
+  transform: translateY(50%);
+}
+
+.custom-line-val {
+  position: absolute;
+  transform: translateY(-20rpx);
+  font-size: 20rpx;
+  color: #475569;
+}
+
+.custom-bar-label {
+  font-size: 22rpx;
+  color: #475569;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.custom-fallback-box {
+  padding: 16rpx;
+  border: 1px dashed #cbd5e1;
+  border-radius: 12rpx;
+}
+
+.custom-fallback-label {
+  font-size: 22rpx;
+  color: #64748b;
+}

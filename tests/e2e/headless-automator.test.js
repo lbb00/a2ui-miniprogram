@@ -52,6 +52,11 @@ async function runHeadlessAutomator() {
     pageInstance.switchCase(loginIndex, false);
     pageInstance.skipToDirect();
   }
+  assert.strictEqual(pageInstance.data.streamProgressPercent, 100, 'skipToDirect must set progress to 100%');
+  assert(
+    typeof pageInstance.data.streamSummaryText === 'string' && pageInstance.data.streamSummaryText.startsWith('Ready · '),
+    `skipToDirect must sync streamSummaryText to Ready, got "${pageInstance.data.streamSummaryText}"`
+  );
 
   // ================= Stage 1: Structure & Two-Way Binding =================
   console.log('--- [Stage 1] Structure and two-way data flow (00_simple-login-form) ---');

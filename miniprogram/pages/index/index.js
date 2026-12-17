@@ -363,12 +363,20 @@ Page({
       if (typeof surfaceComp.setEngine === 'function') surfaceComp.setEngine(this.engine);
     }
 
+    // Sync stream position before processing so subscriber notifications see completed progress
+    this.setData({
+      isStreaming: false,
+      currentMessageIndex: messages.length,
+      streamProgressPercent: 100,
+    });
+
     this.engine.process(messages);
 
     this.setData({
       isStreaming: false,
       currentMessageIndex: messages.length,
       streamProgressPercent: 100,
+      streamSummaryText: `Ready · ${this.data.nodeCount} nodes`,
       streamLog: appendCircularLog(this.data.streamLog, `> [Skip] All ${messages.length} chunks assembled\n`),
     });
   },
