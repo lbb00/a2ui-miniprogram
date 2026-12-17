@@ -1057,6 +1057,218 @@ async function run() {
     assert.ok(strictEngine.catalogs.has('https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json'));
   });
 
+  await check('34. Foundation Dialog close (both unbound trigger & data-bound open) stops descendant AudioPlayer and supports reopening', async () => {
+    const prevAudio = global.wx && global.wx.createInnerAudioContext;
+    const prevNextTick = global.wx && global.wx.nextTick;
+    if (!global.wx) global.wx = {};
+    const ctxs = [];
+    global.wx.nextTick = (fn) => setTimeout(fn, 15);
+    global.wx.createInnerAudioContext = () => {
+      const c = { src: '', stopped: 0, destroyed: 0, onEnded() {}, onError() {}, onStop() {}, play() {}, pause() {}, stop() { c.stopped++; }, destroy() { c.destroyed++; } };
+      ctxs.push(c);
+      return c;
+    };
+
+    const { encodeUiKey } = require('../miniprogram/core/engine');
+    const surfCompId = simulate.load(SURFACE_PATH, { rootPath: ROOT_MP_PATH });
+    const fnCompId = simulate.load(FOUNDATION_PATH, { rootPath: ROOT_MP_PATH });
+    const surf = simulate.render(surfCompId, { surfaceId: 's_fn_dlg' });
+    surf.attach(document.createElement('div'));
+    const dlgComp = simulate.render(fnCompId, { surfaceId: 's_fn_dlg', node: null, uiState: {} });
+    dlgComp.attach(document.createElement('div'));
+    try {
+      const engine = new A2UIEngine();
+      registerFoundationCatalog(engine);
+      const syncChildFromSurface = () => {
+        dlgComp.setData({
+          node: surf.data.localRenderTree,
+          uiState: surf.data.uiState,
+        });
+      };
+      dlgComp.addEventListener('uiStateChange', (e) => {
+        surf.instance.onCustomUIStateChange(e);
+        syncChildFromSurface();
+      });
+      dlgComp.addEventListener('inputChange', (e) => {
+        surf.instance.onCustomInput(e);
+        syncChildFromSurface();
+      });
+
+      engine.process({
+        version: '1.0',
+        createSurface: {
+          surfaceId: 's_fn_dlg',
+          catalogId: FOUNDATION_CATALOG_ID,
+          dataModel: { dlgOpen: true },
+          components: [
+            { id: 'root', component: 'Dialog', title: 'Player', open: { '@path': '/dlgOpen' }, trigger: 'open_btn', content: 'dlg_aud' },
+            { id: 'open_btn', component: 'Button', text: 'Open' },
+            { id: 'dlg_aud', component: 'AudioPlayer', url: 'https://cdn.example.com/dlg.mp3', description: 'Track' },
+          ],
+        },
+      });
+      surf.instance.setEngine(engine);
+      syncChildFromSurface();
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.ok(dlgComp.querySelector('.a2ui-fn-dialog-scrim'), 'Bound open:true Dialog starts open');
+
+      const audKey = encodeUiKey('dlg_aud__modal_cnt');
+      surf.instance._toggleAudio('dlg_aud__modal_cnt', 'https://cdn.example.com/dlg.mp3', audKey);
+      syncChildFromSurface();
+      assert.strictEqual(surf.data.uiState[`${audKey}_playing`], true);
+      assert.strictEqual(ctxs.length, 1);
+
+      // Closing bound Dialog via real WXML tap must stop audio AND set model /dlgOpen=false
+      dlgComp.querySelector('.a2ui-fn-dialog-close').dispatchEvent('tap');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.strictEqual(engine.surfaces.get('s_fn_dlg').dataModel.dlgOpen, false);
+      assert.strictEqual(ctxs[0].destroyed >= 1, true, 'Closing bound Dialog via UI must stop/destroy AudioPlayer');
+      assert.strictEqual(surf.data.uiState[`${audKey}_playing`], false);
+
+      // Reopening Dialog via backend updateDataModel must reopen Dialog even after earlier UI close
+      engine.process({ version: '1.0', updateDataModel: { surfaceId: 's_fn_dlg', path: '/dlgOpen', value: true } });
+      await new Promise((r) => setTimeout(r, 30));
+      syncChildFromSurface();
+      assert.ok(dlgComp.querySelector('.a2ui-fn-dialog-scrim'), 'Backend updateDataModel(/dlgOpen=true) must reopen Dialog');
+
+      // Closing via backend updateDataModel(/dlgOpen=false) must also stop AudioPlayer
+      surf.instance._toggleAudio('dlg_aud__modal_cnt', 'https://cdn.example.com/dlg.mp3', audKey);
+      syncChildFromSurface();
+      assert.strictEqual(surf.data.uiState[`${audKey}_playing`], true);
+      engine.process({ version: '1.0', updateDataModel: { surfaceId: 's_fn_dlg', path: '/dlgOpen', value: false } });
+      await new Promise((r) => setTimeout(r, 30));
+      syncChildFromSurface();
+      assert.strictEqual(ctxs[1].destroyed >= 1, true, 'Backend closing bound Dialog must stop/destroy AudioPlayer');
+      assert.strictEqual(surf.data.uiState[`${audKey}_playing`], false);
+
+      // Unbound Dialog (no open binding) must also stop audio when closed via trigger/close taps
+      engine.process({
+        version: '1.0',
+        updateComponents: {
+          surfaceId: 's_fn_dlg',
+          components: [
+            { id: 'root', component: 'Dialog', title: 'Unbound', trigger: 'open_btn', content: 'dlg_aud' },
+          ],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      syncChildFromSurface();
+      dlgComp.querySelector('.a2ui-fn-dialog-trigger').dispatchEvent('tap');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(dlgComp.querySelector('.a2ui-fn-dialog-scrim'), 'Unbound Dialog must open on trigger tap');
+      surf.instance._toggleAudio('dlg_aud__modal_cnt', 'https://cdn.example.com/dlg.mp3', audKey);
+      syncChildFromSurface();
+      assert.strictEqual(surf.data.uiState[`${audKey}_playing`], true);
+      dlgComp.querySelector('.a2ui-fn-dialog-close').dispatchEvent('tap');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.strictEqual(ctxs[2].destroyed >= 1, true, 'Closing unbound Dialog must stop/destroy AudioPlayer');
+      assert.strictEqual(surf.data.uiState[`${audKey}_playing`], false);
+    } finally {
+      surf.detach();
+      if (prevAudio) global.wx.createInnerAudioContext = prevAudio;
+      if (prevNextTick) global.wx.nextTick = prevNextTick;
+    }
+  });
+
+  await check('35. Dismissing Foundation Banner or hiding node (visible: false) stops descendant AudioPlayer', () => {
+    const prevAudio = global.wx && global.wx.createInnerAudioContext;
+    const prevNextTick = global.wx && global.wx.nextTick;
+    if (!global.wx) global.wx = {};
+    const ctxs = [];
+    global.wx.nextTick = (fn) => setTimeout(fn, 15);
+    global.wx.createInnerAudioContext = () => {
+      const c = { src: '', stopped: 0, destroyed: 0, onEnded() {}, onError() {}, onStop() {}, play() {}, pause() {}, stop() { c.stopped++; }, destroy() { c.destroyed++; } };
+      ctxs.push(c);
+      return c;
+    };
+
+    const { encodeUiKey } = require('../miniprogram/core/engine');
+    const surfId = simulate.load(SURFACE_PATH, { rootPath: ROOT_MP_PATH });
+    const surf = simulate.render(surfId, { surfaceId: 's_vis_aud' });
+    surf.attach(document.createElement('div'));
+    try {
+      const engine = new A2UIEngine();
+      registerFoundationCatalog(engine);
+      engine.process({
+        version: '1.0',
+        createSurface: {
+          surfaceId: 's_vis_aud',
+          catalogId: FOUNDATION_CATALOG_ID,
+          dataModel: { showBox: true },
+          components: [
+            { id: 'root', component: 'Banner', title: 'Media', closeButton: true, children: ['b_aud'] },
+            { id: 'b_aud', component: 'AudioPlayer', url: 'https://cdn.example.com/banner.mp3', description: 'Clip' },
+          ],
+        },
+      });
+      surf.instance.setEngine(engine);
+      const bannerKey = encodeUiKey('root');
+      const audKey = encodeUiKey('b_aud');
+      surf.instance._toggleAudio('b_aud', 'https://cdn.example.com/banner.mp3', audKey);
+      assert.strictEqual(surfacePlaying(surf, audKey), true);
+
+      // Simulate Banner close via uiStateChange (banner dismissed)
+      surf.instance.onCustomUIStateChange({ detail: { key: `${bannerKey}_dismissed`, value: true } });
+      assert.strictEqual(ctxs[0].destroyed >= 1, true, 'Dismissing Banner must destroy descendant AudioPlayer context');
+      assert.strictEqual(surfacePlaying(surf, audKey), false);
+
+      // Simulate visible: false on AudioPlayer or parent container
+      engine.process({
+        version: '1.0',
+        createSurface: {
+          surfaceId: 's_vis_aud',
+          catalogId: FOUNDATION_CATALOG_ID,
+          dataModel: { showBox: true },
+          components: [
+            { id: 'root', component: 'Column', visible: { '@path': '/showBox' }, children: ['v_aud'] },
+            { id: 'v_aud', component: 'AudioPlayer', url: 'https://cdn.example.com/vis.mp3', description: 'Clip' },
+          ],
+        },
+      });
+      const vKey = encodeUiKey('v_aud');
+      surf.instance.resetSession();
+      surf.instance._toggleAudio('v_aud', 'https://cdn.example.com/vis.mp3', vKey);
+      assert.strictEqual(surfacePlaying(surf, vKey), true);
+      engine.process({ version: '1.0', updateDataModel: { surfaceId: 's_vis_aud', path: '/showBox', value: false } });
+      surf.instance._applyTreeUpdate(surf.data.localRenderTree, engine.getRenderTree('s_vis_aud'), 's_vis_aud');
+      assert.strictEqual(ctxs[1].destroyed >= 1, true, 'Hiding ancestor with visible=false must destroy AudioPlayer context');
+      assert.strictEqual(surfacePlaying(surf, vKey), false);
+    } finally {
+      surf.detach();
+      if (prevAudio) global.wx.createInnerAudioContext = prevAudio;
+      if (prevNextTick) global.wx.nextTick = prevNextTick;
+    }
+
+    function surfacePlaying(s, key) {
+      return Boolean(s.data.uiState && s.data.uiState[`${key}_playing`]);
+    }
+  });
+
+  await check('36. strictCatalog stops scanning ${...} after quoted literal ending with escaped backslash', () => {
+    const engine = new A2UIEngine({ strictCatalog: true });
+    engine.addCatalog('cat_bs', {
+      protocolVersion: '1.0',
+      functions: [{ name: 'rpcArgs', allowedCallers: ['agent'] }],
+    });
+    engine.registerRendererFunction('rpcArgs', (a) => a);
+    engine.process({ version: '1.0', createSurface: { surfaceId: 's_bs', catalogId: 'cat_bs' } });
+
+    // Trailing escaped backslash before closing quote: "C:\\" must close before '}', ignoring literal text outside ${...}
+    const ok = engine.callRendererFunction({
+      surfaceId: 's_bs',
+      functionCallId: 'fc_bs_ok',
+      callFunction: {
+        '@call': 'rpcArgs',
+        args: {
+          msg: '${formatString(value: "C:\\\\")} SafeText (USD)',
+        },
+      },
+    });
+    assert.strictEqual(ok.rendererFunctionResponse.error, undefined, `Unexpected error: ${JSON.stringify(ok.rendererFunctionResponse.error)}`);
+    assert.strictEqual(ok.rendererFunctionResponse.value.msg, 'C:\\ SafeText (USD)');
+  });
+
   console.log(`\nSummary: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

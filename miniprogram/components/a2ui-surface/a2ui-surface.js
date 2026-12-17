@@ -18,27 +18,82 @@ function isSameMessage(m1, m2) {
   }
 }
 
-function collectAudioPlayerUrls(rootNode, uiState = null, out = new Map()) {
+function getNodeUiKey(node) {
+  if (!node || typeof node !== 'object') return 'def';
+  return node.uiKey || String(node.id || 'def').replace(/[^a-zA-Z0-9_]/g, '_');
+}
+
+function collectOverlayOpenProps(rootNode, out = new Map()) {
   if (!rootNode || typeof rootNode !== 'object') return out;
-  const key = rootNode.uiKey || String(rootNode.id || 'def').replace(/[^a-zA-Z0-9_]/g, '_');
+  if (rootNode.component === 'Modal' || rootNode.component === 'Dialog') {
+    out.set(getNodeUiKey(rootNode), rootNode.open);
+  }
+  if (Array.isArray(rootNode.children)) {
+    for (const child of rootNode.children) {
+      collectOverlayOpenProps(child, out);
+    }
+  }
+  if (rootNode.triggerNode) collectOverlayOpenProps(rootNode.triggerNode, out);
+  if (rootNode.contentNode) collectOverlayOpenProps(rootNode.contentNode, out);
+  return out;
+}
+
+function syncOverlayUiStateFromTrees(instance, oldTree, newTree, updates) {
+  const uiState = (instance && instance.data && instance.data.uiState) || null;
+  if (!uiState || !newTree) return uiState;
+  const newOverlays = collectOverlayOpenProps(newTree);
+  if (newOverlays.size === 0) return uiState;
+  const oldOverlays = collectOverlayOpenProps(oldTree);
+  let nextUiState = uiState;
+  for (const [key, newOpen] of newOverlays.entries()) {
+    const openKey = `${key}_open`;
+    if (!Object.prototype.hasOwnProperty.call(uiState, openKey)) continue;
+    const oldOpen = oldOverlays.get(key);
+    if (newOpen !== undefined && newOpen !== oldOpen) {
+      const nextVal = Boolean(newOpen);
+      updates[`uiState.${openKey}`] = nextVal;
+      if (nextUiState === uiState) {
+        nextUiState = Object.assign({}, uiState);
+      }
+      nextUiState[openKey] = nextVal;
+    }
+  }
+  return nextUiState;
+}
+
+function collectAudioPlayerUrls(rootNode, uiState = null, out = new Map()) {
+  if (!rootNode || typeof rootNode !== 'object' || rootNode.visible === false) return out;
+  const key = getNodeUiKey(rootNode);
+
+  if (uiState && uiState[`${key}_hidden`]) {
+    return out;
+  }
+  if (rootNode.component === 'Banner' && uiState && uiState[`${key}_dismissed`]) {
+    return out;
+  }
 
   if (rootNode.component === 'AudioPlayer') {
     out.set(key, rootNode.url || '');
   }
 
-  if (rootNode.component === 'Modal') {
-    const isOpen = Boolean(uiState && uiState[`${key}_open`]);
+  if (rootNode.component === 'Modal' || rootNode.component === 'Dialog') {
     const triggerNode = rootNode.triggerNode
-      || (!rootNode.contentNode && Array.isArray(rootNode.children) ? rootNode.children[0] : null);
+      || (rootNode.component === 'Modal' && !rootNode.contentNode && Array.isArray(rootNode.children) ? rootNode.children[0] : null);
     if (triggerNode) {
       collectAudioPlayerUrls(triggerNode, uiState, out);
     }
+    const openKey = `${key}_open`;
+    const hasUiOpen = uiState && Object.prototype.hasOwnProperty.call(uiState, openKey);
+    const isOpen = hasUiOpen ? Boolean(uiState[openKey]) : Boolean(rootNode.open);
     if (isOpen) {
       if (rootNode.contentNode) {
         collectAudioPlayerUrls(rootNode.contentNode, uiState, out);
-      } else if (Array.isArray(rootNode.children)) {
-        for (let idx = triggerNode && rootNode.children[0] === triggerNode ? 1 : 0; idx < rootNode.children.length; idx++) {
-          collectAudioPlayerUrls(rootNode.children[idx], uiState, out);
+      }
+      if (Array.isArray(rootNode.children)) {
+        for (const child of rootNode.children) {
+          if (triggerNode && child === triggerNode) continue;
+          if (rootNode.contentNode && child === rootNode.contentNode) continue;
+          collectAudioPlayerUrls(child, uiState, out);
         }
       }
     }
@@ -393,7 +448,8 @@ Component({
       }
 
       const audioUiResets = {};
-      reconcileAudioContexts(this, newTree, audioUiResets);
+      const syncedUiState = syncOverlayUiStateFromTrees(this, oldTree, newTree, audioUiResets);
+      reconcileAudioContexts(this, newTree, audioUiResets, syncedUiState);
 
       if (oldTree && typeof oldTree === 'object' && engine && typeof engine.computeTreePatches === 'function') {
         const patchOpts = Object.assign(
@@ -867,14 +923,12 @@ Component({
       if (detail.kind === 'choiceFilter') {
         const key = this._safeKey(detail.id, detail.uikey);
         const value = detail.value !== undefined ? String(detail.value) : '';
-        this.setData({
-          [`uiState.${key}_filter`]: value,
-        });
+        this._updateUiStateWithAudioReconcile(`${key}_filter`, value);
         return;
       }
       const { key, value } = detail;
-      if (key) {
-        this.setData({ [`uiState.${key}`]: value });
+      if (key && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
+        this._updateUiStateWithAudioReconcile(key, value);
       }
     },
 
@@ -996,7 +1050,8 @@ Component({
 
         const audioUiResets = {};
         if (newTree) {
-          reconcileAudioContexts(this, newTree, audioUiResets);
+          const syncedUiState = syncOverlayUiStateFromTrees(this, oldTree, newTree, audioUiResets);
+          reconcileAudioContexts(this, newTree, audioUiResets, syncedUiState);
         } else {
           destroyAudioContexts(this, audioUiResets);
         }

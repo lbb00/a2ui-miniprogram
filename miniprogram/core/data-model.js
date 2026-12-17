@@ -380,6 +380,58 @@ function findCloseBrace(str, startPos) {
 }
 
 /**
+ * Extracts function names referenced inside a ${...} expression while ignoring quoted string literals.
+ */
+function extractExprFunctionNames(str, out = new Set()) {
+  if (typeof str !== 'string' || !str) return out;
+  let inQuote = null;
+  let i = 0;
+  while (i < str.length) {
+    const ch = str[i];
+    if (inQuote) {
+      if (ch === inQuote) {
+        let bsCount = 0;
+        let j = i - 1;
+        while (j >= 0 && str[j] === '\\') {
+          bsCount++;
+          j--;
+        }
+        if (bsCount % 2 === 0) {
+          inQuote = null;
+        }
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      i++;
+      continue;
+    }
+    if (/[@a-zA-Z0-9_]/.test(ch)) {
+      let end = i + 1;
+      while (end < str.length && /[@a-zA-Z0-9_]/.test(str[end])) {
+        end++;
+      }
+      const rawName = str.slice(i, end);
+      let ws = end;
+      while (ws < str.length && /\s/.test(str[ws])) {
+        ws++;
+      }
+      if (ws < str.length && str[ws] === '(') {
+        out.add(rawName.startsWith('@') ? rawName.slice(1) : rawName);
+        i = ws + 1;
+        continue;
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+  return out;
+}
+
+/**
  * Shared scalar literal token parser for both expression evaluation and argument syntax.
  * Returns { matched: true, value } or { matched: false }.
  */
@@ -1009,6 +1061,14 @@ function openUrl(url) {
  */
 const DEFAULT_CATALOG_ID = 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json';
 
+const BUILTIN_BASIC_CATALOG = Object.freeze({
+  catalogId: DEFAULT_CATALOG_ID,
+  protocolVersion: '1.0',
+  functions: BUILTIN_BASIC_FUNCTIONS,
+  allowedCallers: Object.freeze(['agent', 'renderer']),
+  isBuiltin: true,
+});
+
 function createRendererCapabilities(supportedCatalogs) {
   let catalogIds = [];
   let inlineCatalogs = undefined;
@@ -1340,6 +1400,9 @@ module.exports = {
   BUILTIN_BASIC_FUNCTIONS,
   BUILTIN_RENDERER_FUNCTIONS,
   DEFAULT_CATALOG_ID,
+  BUILTIN_BASIC_CATALOG,
+  findCloseBrace,
+  extractExprFunctionNames,
   isSafeRegex,
   executePluralize,
   openUrl,

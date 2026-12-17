@@ -8,6 +8,9 @@ const {
   A2UI_VERSION,
   A2UI_MIME_TYPE,
   DEFAULT_CATALOG_ID,
+  BUILTIN_BASIC_CATALOG,
+  findCloseBrace,
+  extractExprFunctionNames,
   isPathBinding,
   resolveValue,
   resolveDeep,
@@ -177,56 +180,6 @@ function parseDateTimeParts(rawStr) {
 }
 
 /**
- * Extracts function names referenced inside template interpolation expressions, ignoring quoted literals.
- */
-function extractExprFunctions(str, out) {
-  let inQuote = null;
-  let i = 0;
-  while (i < str.length) {
-    const ch = str[i];
-    if (inQuote) {
-      if (ch === inQuote) {
-        let bsCount = 0;
-        let j = i - 1;
-        while (j >= 0 && str[j] === '\\') {
-          bsCount++;
-          j--;
-        }
-        if (bsCount % 2 === 0) {
-          inQuote = null;
-        }
-      }
-      i++;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch;
-      i++;
-      continue;
-    }
-    if (/[@a-zA-Z0-9_]/.test(ch)) {
-      let end = i + 1;
-      while (end < str.length && /[@a-zA-Z0-9_]/.test(str[end])) {
-        end++;
-      }
-      const rawName = str.slice(i, end);
-      let ws = end;
-      while (ws < str.length && /\s/.test(str[ws])) {
-        ws++;
-      }
-      if (ws < str.length && str[ws] === '(') {
-        out.add(rawName.startsWith('@') ? rawName.slice(1) : rawName);
-        i = ws + 1;
-        continue;
-      }
-      i = end;
-      continue;
-    }
-    i++;
-  }
-}
-
-/**
  * Recursively collects function names referenced via @call, call, or ${...} in arguments
  */
 function collectCalledFunctions(val, out = new Set(), seen = new WeakSet()) {
@@ -236,25 +189,10 @@ function collectCalledFunctions(val, out = new Set(), seen = new WeakSet()) {
       let idx = 0;
       while ((idx = val.indexOf('${', idx)) !== -1) {
         const innerStart = idx + 2;
-        let depth = 1;
-        let inQuote = null;
-        let i = innerStart;
-        for (; i < val.length; i++) {
-          const ch = val[i];
-          if (inQuote) {
-            if (ch === inQuote && val[i - 1] !== '\\') inQuote = null;
-          } else if (ch === '"' || ch === "'") {
-            inQuote = ch;
-          } else if (ch === '{') {
-            depth++;
-          } else if (ch === '}') {
-            depth--;
-            if (depth === 0) break;
-          }
-        }
-        const expr = depth === 0 ? val.slice(innerStart, i) : val.slice(innerStart);
-        extractExprFunctions(expr, out);
-        idx = (depth === 0 ? i + 1 : val.length);
+        const closeIdx = findCloseBrace(val, innerStart);
+        const expr = closeIdx >= 0 ? val.slice(innerStart, closeIdx) : val.slice(innerStart);
+        extractExprFunctionNames(expr, out);
+        idx = closeIdx >= 0 ? closeIdx + 1 : val.length;
       }
     }
     return out;
@@ -817,9 +755,8 @@ class A2UIEngine {
       const compCatalogId = comp['@catalogId'] !== undefined ? comp['@catalogId'] : comp.catalogId;
       let rejectedByStrict = false;
       if (this.strictCatalog && compCatalogId) {
-        const cat = this.catalogs.get(compCatalogId);
-        const builtinBasic = !cat && this._isBuiltinBasicCatalog(compCatalogId, surface.protocolVersion);
-        if (!builtinBasic && (!cat || (surface.protocolVersion && cat.protocolVersion && surface.protocolVersion !== cat.protocolVersion))) {
+        const cat = this._resolveCatalogRecord(compCatalogId);
+        if (!cat || (surface.protocolVersion && cat.protocolVersion && surface.protocolVersion !== cat.protocolVersion)) {
           this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, `/components/${comp.id}/@catalogId`, `CatalogError: Incompatible or unknown catalog '${compCatalogId}'`);
           rejectedByStrict = true;
         }
@@ -844,11 +781,16 @@ class A2UIEngine {
     });
   }
 
-  _isBuiltinBasicCatalog(catalogId, protocolVersion = undefined) {
-    return (
-      catalogId === DEFAULT_CATALOG_ID &&
-      (!protocolVersion || protocolVersion === '1.0')
-    );
+  _resolveCatalogRecord(catalogId) {
+    if (!catalogId) return null;
+    if (this.catalogs.has(catalogId)) return this.catalogs.get(catalogId);
+    if (catalogId === DEFAULT_CATALOG_ID) {
+      return {
+        ...BUILTIN_BASIC_CATALOG,
+        components: KNOWN_COMPONENTS,
+      };
+    }
+    return null;
   }
 
   /**
@@ -1686,18 +1628,18 @@ class A2UIEngine {
           console.warn('[A2UI] createSurface.theme is deprecated; prefer catalog-level styling tokens.');
         }
 
-        if (
-          this.strictCatalog &&
-          catalogId &&
-          !this.catalogs.has(catalogId) &&
-          !this._isBuiltinBasicCatalog(catalogId, effectiveProtocolVersion)
-        ) {
-          this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, '/createSurface/catalogId', `CatalogError: Unknown catalog '${catalogId}'`);
-          return null;
+        if (this.strictCatalog && catalogId) {
+          const cat = this._resolveCatalogRecord(catalogId);
+          if (!cat || (cat.isBuiltin && effectiveProtocolVersion && effectiveProtocolVersion !== cat.protocolVersion)) {
+            this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, '/createSurface/catalogId', `CatalogError: Unknown catalog '${catalogId}'`);
+            return null;
+          }
         }
         if (this.strictCatalog && Array.isArray(rawCatalogIds)) {
           for (const cid of rawCatalogIds) {
-            if (cid && !this.catalogs.has(cid) && !this._isBuiltinBasicCatalog(cid, effectiveProtocolVersion)) {
+            if (!cid) continue;
+            const cat = this._resolveCatalogRecord(cid);
+            if (!cat || (cat.isBuiltin && effectiveProtocolVersion && effectiveProtocolVersion !== cat.protocolVersion)) {
               this.emitError(surfaceId, ErrorCodes.VALIDATION_FAILED, '/createSurface/catalogIds', `CatalogError: Unknown catalog '${cid}'`);
               return null;
             }
@@ -1990,6 +1932,9 @@ class A2UIEngine {
       if (comp['@metadata'] !== undefined || comp.metadata !== undefined) {
         const metaVal = comp['@metadata'] !== undefined ? comp['@metadata'] : comp.metadata;
         node.metadata = resolveDeep(metaVal, dataModel, scope, 0, new WeakSet(), evalCtx);
+      }
+      if (comp.visible !== undefined) {
+        node.visible = toBool(resolveValue(comp.visible, dataModel, scope, evalCtx));
       }
 
       const extractBoundPointer = (rawPropVal) => {

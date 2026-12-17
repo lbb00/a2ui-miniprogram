@@ -133,6 +133,9 @@ Component({
     'node, surfaceId'(newNode) {
       this._syncNodeState(newNode);
     },
+    uiState(newUiState) {
+      this._syncVisibilityFromUiState(newUiState);
+    },
   },
 
   data: {
@@ -170,6 +173,63 @@ Component({
   },
 
   methods: {
+    _resolveBannerDismissed(node, uiState, uiKey, identityChanged) {
+      const dismissedKey = `${uiKey}_dismissed`;
+      const hasSurfaceDismissed = Object.prototype.hasOwnProperty.call(uiState, dismissedKey);
+      if (hasSurfaceDismissed) {
+        this._sawSurfaceBannerUiState = true;
+        return Boolean(uiState[dismissedKey]);
+      }
+      if (this._sawSurfaceBannerUiState || identityChanged) {
+        this._sawSurfaceBannerUiState = false;
+        return false;
+      }
+      return Boolean(this.data.bannerDismissed);
+    },
+
+    _resolveDialogOpen(node, uiState, uiKey, identityChanged, propOpenChanged) {
+      const openKey = `${uiKey}_open`;
+      const hasSurfaceOpen = Object.prototype.hasOwnProperty.call(uiState, openKey);
+      if (propOpenChanged && node.open !== undefined) {
+        return { isOpen: Boolean(node.open), syncLocal: true };
+      }
+      if (hasSurfaceOpen) {
+        this._sawSurfaceDialogUiState = true;
+        return { isOpen: Boolean(uiState[openKey]), syncLocal: true };
+      }
+      const clearedBySurface = this._sawSurfaceDialogUiState;
+      if (clearedBySurface) {
+        this._sawSurfaceDialogUiState = false;
+        this._hasLocalDialogOverride = false;
+      }
+      const isOpen = this._hasLocalDialogOverride
+        ? Boolean(this.data.localDialogOpen)
+        : (node.open !== undefined ? Boolean(node.open) : false);
+      return { isOpen, syncLocal: propOpenChanged || clearedBySurface };
+    },
+
+    _syncVisibilityFromUiState(rawUiState) {
+      const node = this.data && this.data.node;
+      if (!node || typeof node !== 'object') return;
+      const comp = node.component;
+      if (comp !== 'Banner' && comp !== 'Dialog') return;
+      const uiState = rawUiState || {};
+      const uiKey = typeof this._resolveUiKey === 'function'
+        ? this._resolveUiKey()
+        : (node.uiKey || String(node.id || 'def').replace(/[^a-zA-Z0-9_]/g, '_'));
+      if (comp === 'Banner') {
+        const bannerDismissed = this._resolveBannerDismissed(node, uiState, uiKey, false);
+        if (bannerDismissed !== this.data.bannerDismissed) {
+          this.setData({ bannerDismissed });
+        }
+      } else if (comp === 'Dialog') {
+        const { isOpen, syncLocal } = this._resolveDialogOpen(node, uiState, uiKey, false, false);
+        if (isOpen !== this.data.dialogOpen || (syncLocal && isOpen !== this.data.localDialogOpen)) {
+          this.setData(syncLocal ? { dialogOpen: isOpen, localDialogOpen: isOpen } : { dialogOpen: isOpen });
+        }
+      }
+    },
+
     _syncNodeState(node) {
       if (!node || typeof node !== 'object') return;
       const comp = node.component;
@@ -178,12 +238,21 @@ Component({
       if (identityChanged) {
         this._lastInstanceIdentity = nodeIdentity;
         this._lastExternalSearchQuery = undefined;
+        this._lastPropOpen = undefined;
+        this._hasLocalDialogOverride = false;
+        this._sawSurfaceDialogUiState = false;
+        this._sawSurfaceBannerUiState = false;
       }
 
       const resolvedAccentColor = resolveColorValue(
         node.selectionColor || node.indicatorColor || node.color,
         '#1777ee'
       );
+
+      const uiKey = typeof this._resolveUiKey === 'function'
+        ? this._resolveUiKey()
+        : (node.uiKey || String(node.id || 'def').replace(/[^a-zA-Z0-9_]/g, '_'));
+      const uiState = (this.data && this.data.uiState) || {};
 
       const nextState = {
         resolvedAccentColor,
@@ -213,15 +282,16 @@ Component({
           : (node.containerColor && (String(node.containerColor).includes('danger') || String(node.containerColor).includes('error')) ? '⛔' : 'ℹ');
         nextState.bannerIconGlyph = node.icon ? resolveIconGlyph(node.icon, fallbackIcon) : '';
         nextState.bannerActions = Array.isArray(node.actions) ? node.actions : [];
-        if (identityChanged) {
-          nextState.bannerDismissed = false;
-        }
+        nextState.bannerDismissed = this._resolveBannerDismissed(node, uiState, uiKey, identityChanged);
       } else if (comp === 'Dialog') {
-        const isOpen = node.open !== undefined
-          ? Boolean(node.open)
-          : Boolean(identityChanged ? false : this.data.localDialogOpen);
+        const propOpenChanged = identityChanged || node.open !== this._lastPropOpen;
+        if (propOpenChanged) {
+          this._lastPropOpen = node.open;
+          this._hasLocalDialogOverride = false;
+        }
+        const { isOpen, syncLocal } = this._resolveDialogOpen(node, uiState, uiKey, identityChanged, propOpenChanged);
         nextState.dialogOpen = isOpen;
-        if (node.open !== undefined || identityChanged) {
+        if (syncLocal) {
           nextState.localDialogOpen = isOpen;
         }
         const trigId = node.triggerNode ? node.triggerNode.id : null;
@@ -604,20 +674,31 @@ Component({
     onBannerClose() {
       const node = this.data.node;
       this.setData({ bannerDismissed: true });
+      if (typeof this.emitUIStateChange === 'function') {
+        this.emitUIStateChange(`${this._resolveUiKey()}_dismissed`, true);
+      }
       if (node && node.action) {
         this.dispatchAction({ dismissed: true });
       }
     },
 
+    _setDialogOpen(nextOpen) {
+      const val = Boolean(nextOpen);
+      this._hasLocalDialogOverride = true;
+      this.setData({ dialogOpen: val, localDialogOpen: val });
+      if (typeof this.emitUIStateChange === 'function') {
+        this.emitUIStateChange(`${this._resolveUiKey()}_open`, val);
+      }
+      this.dispatchInput(val, 'open');
+    },
+
     onDialogOpen() {
-      this.setData({ dialogOpen: true, localDialogOpen: true });
-      this.dispatchInput(true, 'open');
+      this._setDialogOpen(true);
     },
 
     onDialogClose() {
       const node = this.data.node;
-      this.setData({ dialogOpen: false, localDialogOpen: false });
-      this.dispatchInput(false, 'open');
+      this._setDialogOpen(false);
       if (node && node.action) {
         this.dispatchAction({ dismissed: true });
       }
@@ -625,8 +706,7 @@ Component({
 
     onDialogConfirm() {
       const node = this.data.node;
-      this.setData({ dialogOpen: false, localDialogOpen: false });
-      this.dispatchInput(false, 'open');
+      this._setDialogOpen(false);
       if (node) {
         this.dispatchAction({ confirmed: true });
       }
@@ -651,8 +731,7 @@ Component({
           { bubbles: true, composed: true }
         );
       }
-      this.setData({ dialogOpen: false, localDialogOpen: false });
-      this.dispatchInput(false, 'open');
+      this._setDialogOpen(false);
     },
 
     noop() {},

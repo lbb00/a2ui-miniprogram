@@ -134,6 +134,41 @@ const a2uiCustomBehavior = (typeof Behavior === 'function')
         },
 
         /**
+         * Resolves the collision-free UI state key prefix matching <a2ui-surface>.
+         */
+        _resolveUiKey() {
+          const node = this.data && this.data.node;
+          if (!node) return 'def';
+          return node.uiKey || String(node.id || 'def').replace(/[^a-zA-Z0-9_]/g, '_');
+        },
+
+        /**
+         * Emits a uiState update upward to <a2ui-surface> so ephemeral UI toggles stay unified with audio/lifecycle reconciliation.
+         */
+        emitUIStateChange(key, value) {
+          if (!key) return;
+          this.triggerEvent(
+            'uiStateChange',
+            {
+              key,
+              value,
+              surfaceId: this.data.surfaceId,
+            },
+            {
+              bubbles: true,
+              composed: true,
+            }
+          );
+        },
+
+        /**
+         * Notifies <a2ui-surface> when a custom container mounts/unmounts its child subtree.
+         */
+        setSubtreeVisible(visible) {
+          this.emitUIStateChange(`${this._resolveUiKey()}_hidden`, !visible);
+        },
+
+        /**
          * Safe input handler: blocks data flushing during IME composition
          */
         handleSafeInput(e) {
