@@ -373,7 +373,9 @@ async function runBenchmark() {
     ]);
     let prevTree = engine.getRenderTree(sId);
     let content = 'Start ';
+    let cumulativeFullBytes = 0;
     let cumulativePatchBytes = 0;
+    let peakChunkPatchBytes = 0;
     let totalPatchKeys = 0;
     const chunks = 30;
     for (let i = 0; i < chunks; i++) {
@@ -383,20 +385,26 @@ async function runBenchmark() {
       });
       const nextTree = engine.getRenderTree(sId);
       const patches = computeTreePatches(prevTree, nextTree, 'localRenderTree');
-      cumulativePatchBytes += Buffer.byteLength(JSON.stringify(patches));
+      const fullStepBytes = Buffer.byteLength(JSON.stringify({ localRenderTree: nextTree }));
+      const patchStepBytes = Buffer.byteLength(JSON.stringify(patches));
+      cumulativeFullBytes += fullStepBytes;
+      cumulativePatchBytes += patchStepBytes;
+      if (patchStepBytes > peakChunkPatchBytes) peakChunkPatchBytes = patchStepBytes;
       totalPatchKeys += Object.keys(patches).length;
       prevTree = nextTree;
     }
-    const fullBytes = Buffer.byteLength(JSON.stringify({ localRenderTree: prevTree }));
+    const avgChunkFullBytes = Math.round(cumulativeFullBytes / chunks);
     const avgChunkPatchBytes = Math.round(cumulativePatchBytes / chunks);
-    const savings = ((1 - avgChunkPatchBytes / fullBytes) * 100).toFixed(2);
+    const cumulativeSavings = ((1 - cumulativePatchBytes / cumulativeFullBytes) * 100).toFixed(2);
     transferScenarios.push({
       scenario: 'Markdown Stream Burst (30 chunks, avg/chunk)',
       source: 'Markdown (@path /content)',
-      fullBytes,
+      fullBytes: avgChunkFullBytes,
       patchBytes: avgChunkPatchBytes,
+      peakPatchBytes: peakChunkPatchBytes,
+      cumulativeFullBytes,
       cumulativeBytes: cumulativePatchBytes,
-      savings: `${savings}%`,
+      savings: `${cumulativeSavings}%`,
       patchesCount: totalPatchKeys,
     });
   }
@@ -404,30 +412,48 @@ async function runBenchmark() {
   // Print Transfer Scenarios Table
   console.log('   Bridge Transfer Volume Comparison (Full Tree vs Delta Patch):');
   transferScenarios.forEach((s) => {
-    const extra = s.cumulativeBytes ? ` | 30-Chunk Total: ${s.cumulativeBytes} B` : '';
+    const extra = s.cumulativeBytes
+      ? ` | Peak: ${s.peakPatchBytes} B | 30-Chunk Total: ${s.cumulativeBytes} / ${s.cumulativeFullBytes} B`
+      : '';
     console.log(`     - [${s.scenario}]`);
     console.log(`       Full AST: ${s.fullBytes.toString().padStart(5)} bytes | Delta Patch: ${s.patchBytes.toString().padStart(4)} bytes | Keys: ${s.patchesCount} | Reduction: ${s.savings}${extra}`);
   });
 
   // Benchmark 2.2: Streaming Frame Batch Scheduler Simulation & Attached Surface Burst
   console.log('\n   Streaming Frame Scheduler (wx.nextTick Coalescing):');
+  function awaitSignal(triggerFn, timeoutMs = 1500) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for frame render`)), timeoutMs);
+      triggerFn(() => {
+        clearTimeout(timer);
+        // Yield microtask so sibling scheduled callbacks finish cleanly before counting
+        Promise.resolve().then(resolve);
+      });
+    });
+  }
+
   const benchComp = simulate.render(compId);
+  const benchHost = document.createElement('div');
+  benchComp.attach(benchHost);
   let rawStreamCount = 100;
   let batchedSetDataCount = 0;
 
-  // Emit 100 tokens rapidly within synchronous loop into real component scheduler
-  for (let i = 0; i < rawStreamCount; i++) {
-    benchComp.instance._scheduleFrameRender(() => {
-      batchedSetDataCount++;
-    });
-  }
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await awaitSignal((done) => {
+    for (let i = 0; i < rawStreamCount; i++) {
+      benchComp.instance._scheduleFrameRender(() => {
+        batchedSetDataCount++;
+        done();
+      });
+    }
+  });
 
   const frameSavings = ((1 - batchedSetDataCount / rawStreamCount) * 100).toFixed(1);
   console.log(`     - Micro-scheduler direct emissions: ${rawStreamCount} calls -> ${batchedSetDataCount} coalesced callback(s) (${frameSavings}% reduction)`);
 
   // Attached <a2ui-surface> end-to-end streaming burst (100 sequential process() calls)
   const streamSurfaceComp = simulate.render(compId, { surfaceId: 'attached_stream' });
+  const streamHost = document.createElement('div');
+  streamSurfaceComp.attach(streamHost);
   const streamEngine = new A2UIEngine();
   streamEngine.process([
     {
@@ -444,6 +470,22 @@ async function runBenchmark() {
 
   let attachedTreeBuilds = 0;
   let attachedSetDataCount = 0;
+  let renderedNotifyDone = null;
+  const waitForRendered = (timeoutMs = 1500) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      renderedNotifyDone = null;
+      reject(new Error(`Timed out after ${timeoutMs}ms waiting for surface render`));
+    }, timeoutMs);
+    renderedNotifyDone = () => {
+      clearTimeout(timer);
+      renderedNotifyDone = null;
+      Promise.resolve().then(resolve);
+    };
+  });
+  streamSurfaceComp.addEventListener('rendered', () => {
+    if (renderedNotifyDone) renderedNotifyDone();
+  });
+
   const origGetRenderTree = streamEngine.getRenderTree.bind(streamEngine);
   streamEngine.getRenderTree = (targetId) => {
     attachedTreeBuilds++;
@@ -455,20 +497,29 @@ async function runBenchmark() {
     return origSurfaceSetData(data, cb);
   };
 
+  // Settle initial setEngine render first so its queued setData callback cannot complete the burst waiter
+  const initRenderDone = waitForRendered();
   streamSurfaceComp.instance.setEngine(streamEngine);
+  await initRenderDone;
   attachedTreeBuilds = 0;
   attachedSetDataCount = 0;
 
   let streamText = '';
+  const burstRenderDone = waitForRendered();
   for (let i = 0; i < rawStreamCount; i++) {
     streamText += `token_${i} `;
     streamEngine.process([
       { updateDataModel: { surfaceId: 'attached_stream', path: '/text', value: streamText } },
     ]);
   }
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  await burstRenderDone;
+  const streamedTextMatches =
+    streamSurfaceComp.instance.data &&
+    streamSurfaceComp.instance.data.localRenderTree &&
+    streamSurfaceComp.instance.data.localRenderTree.children[0] &&
+    streamSurfaceComp.instance.data.localRenderTree.children[0].text === streamText;
 
-  console.log(`     - Attached <a2ui-surface> 100-msg burst: ${attachedTreeBuilds} getRenderTree builds | ${attachedSetDataCount} setData call(s)`);
+  console.log(`     - Attached <a2ui-surface> 100-msg burst: ${attachedTreeBuilds} getRenderTree builds | ${attachedSetDataCount} setData call(s) | ContentSynced: ${streamedTextMatches}`);
   streamSurfaceComp.detach();
   benchComp.detach();
 
@@ -521,35 +572,60 @@ async function runBenchmark() {
   // Benchmark 3: Memory Footprint & Lifecycle Leak Resilience
   // ---------------------------------------------------------------------------------
   console.log('\n👉 [Dimension 3] Memory Footprint & Long-Session Leak Resilience');
-  console.log('   Stress testing 200 surface creation, update and destruction cycles...\n');
+  console.log('   Stress testing 200 surface creation, render, subscription, update & destruction cycles...\n');
 
+  const stressEngine = new A2UIEngine();
+  // Warm up engine maps/closures before taking baseline heap snapshot
+  for (let w = 0; w < 10; w++) {
+    const warmId = `warm_surface_${w}`;
+    const u1 = stressEngine.subscribe(() => {});
+    const u2 = stressEngine.subscribeInvalidation(() => {});
+    stressEngine.process([
+      {
+        createSurface: {
+          surfaceId: warmId,
+          dataModel: { title: 'warm', items: [{ id: 1, name: 'a' }] },
+          components: [
+            { id: 'root', component: 'Column', children: { path: '/items', componentId: 'wt' } },
+            { id: 'wt', component: 'Text', text: { '@path': 'name' } },
+          ],
+        },
+      },
+    ]);
+    stressEngine.getRenderTree(warmId);
+    stressEngine.process([{ deleteSurface: { surfaceId: warmId } }]);
+    u1();
+    u2();
+  }
   if (global.gc) global.gc();
   const baselineHeap = process.memoryUsage().heapUsed;
 
-  const stressEngine = new A2UIEngine();
   const checkpointCycles = [1, 50, 100, 200];
   const heapCheckpoints = [];
 
   for (let i = 1; i <= 200; i++) {
     const sId = `session_surface_${i}`;
+    const unsubTree = stressEngine.subscribe(() => {});
+    const unsubInv = stressEngine.subscribeInvalidation(() => {});
 
-    // 1. Create surface
+    // 1. Create surface with dynamic list
     stressEngine.process([
       {
         createSurface: {
           surfaceId: sId,
-          dataModel: { count: i, title: `Surface #${i}`, items: [1, 2, 3, 4] },
+          dataModel: { count: i, title: `Surface #${i}`, items: [{ n: 'x' }, { n: 'y' }] },
           components: [
-            { id: 'root', component: 'Column', children: ['t1', 't2', 'b1'] },
+            { id: 'root', component: 'Column', children: ['t1', 't2', 'list_box'] },
             { id: 't1', component: 'Text', text: { '@path': '/title' } },
             { id: 't2', component: 'Text', text: `Count: ${i}` },
-            { id: 'b1', component: 'Button', text: 'Action' },
+            { id: 'list_box', component: 'Column', children: { path: '/items', componentId: 'b1' } },
+            { id: 'b1', component: 'Button', text: { '@path': 'n' }, action: { event: { name: 'tap' } } },
           ],
         },
       },
     ]);
 
-    // 2. Mutate data model
+    // 2. Mutate data model and force render + instance indexing
     stressEngine.process([
       {
         updateDataModel: {
@@ -559,8 +635,9 @@ async function runBenchmark() {
         },
       },
     ]);
+    stressEngine.getRenderTree(sId);
 
-    // 3. Delete surface
+    // 3. Delete surface and detach listeners
     stressEngine.process([
       {
         deleteSurface: {
@@ -568,6 +645,8 @@ async function runBenchmark() {
         },
       },
     ]);
+    unsubTree();
+    unsubInv();
 
     if (checkpointCycles.includes(i)) {
       if (global.gc) global.gc();
@@ -588,33 +667,39 @@ async function runBenchmark() {
 
   const finalSurfacesCount = stressEngine.surfaces.size;
   const finalListenersCount = stressEngine.listeners.size;
+  const finalInvListenersCount = stressEngine.invalidationListeners.size;
   const finalHeapDeltaMb = heapCheckpoints[heapCheckpoints.length - 1].deltaMb;
-  const zeroLeaks = finalSurfacesCount === 0 && finalListenersCount === 0;
+  const zeroLeaks = finalSurfacesCount === 0 && finalListenersCount === 0 && finalInvListenersCount === 0;
   console.log(`\n   ✓ Surviving Surfaces in Memory: ${finalSurfacesCount} (Expected: 0)`);
-  console.log(`   ✓ Lingering Event Listeners: ${finalListenersCount} (Expected: 0)`);
-  console.log(`   ✓ Memory Retention & Leak Status: ${zeroLeaks ? 'PASS (0 surfaces / 0 listeners retained)' : 'FAIL (retained objects detected)'}`);
+  console.log(`   ✓ Lingering Listeners: subscribe=${finalListenersCount}, invalidation=${finalInvListenersCount} (Expected: 0/0)`);
+  console.log(`   ✓ Heap Trend After GC (Cycle 200 vs Warmed Baseline): ${finalHeapDeltaMb} MB`);
+  console.log(`   ✓ Deterministic Resource Retention Status: ${zeroLeaks ? 'PASS (0 surfaces / 0 listeners retained)' : 'FAIL (retained objects detected)'}`);
 
   // ---------------------------------------------------------------------------------
   // Benchmark 4: Data Mutation Pipeline & High-Frequency Update Performance
   // ---------------------------------------------------------------------------------
   console.log('\n👉 [Dimension 4] Data Mutation Pipeline & Update Performance');
-  console.log('   Benchmarking isolated RFC 6901 write, AST eval, diff, and end-to-end process()...\n');
+  console.log('   Benchmarking isolated RFC 6901 write, AST eval, diff, and end-to-end engine modes...\n');
 
   const { performance } = require('perf_hooks');
+  const cloneJson = (v) => JSON.parse(JSON.stringify(v));
 
   // 4.1 Isolated phase breakdown (no duplicate notify() tree build in Phase 1)
-  const fixture = require('../fixtures/official-examples/05_product-card.json');
+  const productFixtureRaw = require('../fixtures/official-examples/05_product-card.json');
   const perfEngine = new A2UIEngine();
-  perfEngine.process(fixture.messages);
+  perfEngine.process(cloneJson(productFixtureRaw).messages);
   const sId = 'gallery-product-card';
 
   const warmupIters = 200;
+  let prevWarmTree = perfEngine.getRenderTree(sId);
   for (let i = 0; i < warmupIters; i++) {
     perfEngine.processMessage({
       updateDataModel: { surfaceId: sId, path: '/price', value: 70 + (i % 10) },
     });
     const warmupTree = perfEngine.getRenderTree(sId);
-    computeTreePatches(warmupTree, warmupTree, 'localRenderTree');
+    const warmPatches = computeTreePatches(prevWarmTree, warmupTree, 'localRenderTree');
+    JSON.stringify(warmPatches);
+    prevWarmTree = warmupTree;
   }
 
   let benchTree = perfEngine.getRenderTree(sId);
@@ -659,18 +744,46 @@ async function runBenchmark() {
     benchTree = newTree;
   }
 
-  // Also measure end-to-end process() + surface refresh build cost (to expose notify() overhead)
+  // Compare E2E engine modes after dedicated warmup:
+  // (a) Invalidated headless engine (0 eager subscribe() builders) + explicit render refresh
+  // (b) Eager tree-subscribed engine (legacy subscribe() builder + redundant refresh)
   const e2eEngine = new A2UIEngine();
-  e2eEngine.process(fixture.messages);
+  e2eEngine.process(cloneJson(productFixtureRaw).messages);
   let e2ePrevTree = e2eEngine.getRenderTree(sId);
+  for (let i = 0; i < 100; i++) {
+    e2eEngine.process([{ updateDataModel: { surfaceId: sId, path: '/price', value: 110 + (i % 10) } }]);
+    const wt = e2eEngine.getRenderTree(sId);
+    computeTreePatches(e2ePrevTree, wt, 'localRenderTree');
+    e2ePrevTree = wt;
+  }
   let tE2eProcess = 0;
   for (let i = 0; i < iters; i++) {
     const p0 = performance.now();
-    e2eEngine.process([{ updateDataModel: { surfaceId: sId, path: '/price', value: 110 + (i % 10) } }]);
+    e2eEngine.process([{ updateDataModel: { surfaceId: sId, path: '/price', value: 120 + (i % 10) } }]);
     const nextTree = e2eEngine.getRenderTree(sId);
     computeTreePatches(e2ePrevTree, nextTree, 'localRenderTree');
     tE2eProcess += performance.now() - p0;
     e2ePrevTree = nextTree;
+  }
+
+  const subEngine = new A2UIEngine();
+  subEngine.subscribe(() => {});
+  subEngine.process(cloneJson(productFixtureRaw).messages);
+  let subPrevTree = subEngine.getRenderTree(sId);
+  for (let i = 0; i < 100; i++) {
+    subEngine.process([{ updateDataModel: { surfaceId: sId, path: '/price', value: 130 + (i % 10) } }]);
+    const wt = subEngine.getRenderTree(sId);
+    computeTreePatches(subPrevTree, wt, 'localRenderTree');
+    subPrevTree = wt;
+  }
+  let tSubE2eProcess = 0;
+  for (let i = 0; i < iters; i++) {
+    const p0 = performance.now();
+    subEngine.process([{ updateDataModel: { surfaceId: sId, path: '/price', value: 140 + (i % 10) } }]);
+    const nextTree = subEngine.getRenderTree(sId);
+    computeTreePatches(subPrevTree, nextTree, 'localRenderTree');
+    tSubE2eProcess += performance.now() - p0;
+    subPrevTree = nextTree;
   }
 
   const phaseBreakdown = {
@@ -681,19 +794,21 @@ async function runBenchmark() {
     totalUs: (((tSetIn + tAst + tDiff + tJson) / iters) * 1000).toFixed(1),
     totalMs: ((tSetIn + tAst + tDiff + tJson) / iters).toFixed(3),
     e2eProcessUs: ((tE2eProcess / iters) * 1000).toFixed(1),
+    e2eSubscribedUs: ((tSubE2eProcess / iters) * 1000).toFixed(1),
     frameBudgetPct: ((((tSetIn + tAst + tDiff + tJson) / iters) / 16.66) * 100).toFixed(2),
     patchHits: phasePatchHits,
     avgSerializedBytes: Math.round(totalSerializedBytes / iters),
   };
 
-  console.log('   Isolated Phase Breakdown per Data Mutation (1,000 iterations, after 200 warmup):');
+  console.log('   Isolated Phase Breakdown per Data Mutation (1,000 iterations, after 200 distinct-tree warmup):');
   console.log(`     - Phase 1: processMessage (RFC 6901 write): ${phaseBreakdown.setInUs.padStart(5)} us`);
   console.log(`     - Phase 2: getRenderTree AST Eval (1x):     ${phaseBreakdown.astUs.padStart(5)} us`);
   console.log(`     - Phase 3: computeTreePatches Diff:         ${phaseBreakdown.diffUs.padStart(5)} us`);
   console.log(`     - Phase 4: JSON.stringify Patches:          ${phaseBreakdown.jsonUs.padStart(5)} us`);
   console.log(`     --------------------------------------------------`);
   console.log(`     * Isolated Pipeline Total (JS logic):       ${phaseBreakdown.totalUs.padStart(5)} us (${phaseBreakdown.totalMs} ms) | Patch Hits: ${phaseBreakdown.patchHits}/${iters}`);
-  console.log(`     * Full process()+getRenderTree+Diff E2E:    ${phaseBreakdown.e2eProcessUs.padStart(5)} us (includes notify() overhead)`);
+  console.log(`     * Lazy E2E (process+getRenderTree+Diff):    ${phaseBreakdown.e2eProcessUs.padStart(5)} us (0 eager tree builds in notify)`);
+  console.log(`     * Eager E2E (with subscribe()+Diff):        ${phaseBreakdown.e2eSubscribedUs.padStart(5)} us (includes eager notify() tree build)`);
   console.log(`     * 16.66ms Frame Budget Share (JS only):     ${phaseBreakdown.frameBudgetPct}% (excludes native setData bridge time)`);
 
   // 4.2 Data Mutation Patterns Throughput
@@ -759,7 +874,7 @@ async function runBenchmark() {
   benchPattern(
     'Scalar Primitive Update (/price)',
     () => {
-      const f = require('../fixtures/official-examples/05_product-card.json');
+      const f = cloneJson(productFixtureRaw);
       const e = new A2UIEngine();
       e.process(f.messages);
       return { engine: e, sId: 'gallery-product-card' };
@@ -897,11 +1012,12 @@ async function runBenchmark() {
     }
   );
 
-  // Pattern 6: High-density financial data grid (bound /assets/<i>/price path)
+  // Pattern 6: High-density financial data grid (deep-cloned fixture per setup so initial prices aren't mutated)
+  const gridFixtureRaw = require('../fixtures/official-examples/33_financial-data-grid.json');
   benchPattern(
     'High-Density Grid (33_financial-data-grid)',
     () => {
-      const f = require('../fixtures/official-examples/33_financial-data-grid.json');
+      const f = cloneJson(gridFixtureRaw);
       const e = new A2UIEngine();
       e.process(f.messages);
       const id = Array.from(e.surfaces.keys())[0];
@@ -916,14 +1032,30 @@ async function runBenchmark() {
 
   // Compute observed aggregate metrics for Scorecard and Markdown report
   const singlePatchSizes = transferScenarios.slice(0, 4).map((s) => s.patchBytes);
+  const allPeakPatchSizes = transferScenarios.map((s) => s.peakPatchBytes || s.patchBytes);
   const minPatchBytes = Math.min(...singlePatchSizes);
   const maxPatchBytes = Math.max(...singlePatchSizes);
+  const peakObservedPatchBytes = Math.max(...allPeakPatchSizes);
   const avgPatchSavings = (
     transferScenarios.slice(0, 4).reduce((sum, s) => sum + parseFloat(s.savings), 0) / 4
   ).toFixed(1);
+  const streamScenario = transferScenarios[4];
   const minOpsPerSec = Math.min(...mutationPatterns.map((p) => p.opsPerSec));
   const maxOpsPerSec = Math.max(...mutationPatterns.map((p) => p.opsPerSec));
   const allPatternHitsFull = mutationPatterns.every((p) => p.patchHits === p.iters);
+  const coalescingPassed =
+    batchedSetDataCount === 1 &&
+    attachedTreeBuilds === 1 &&
+    attachedSetDataCount === 1 &&
+    streamedTextMatches;
+  const scorecardPassed =
+    passedCases === caseMetrics.length &&
+    maxDomDepth < 32 &&
+    peakObservedPatchBytes < 256 * 1024 &&
+    coalescingPassed &&
+    cursorProtectionPassed &&
+    zeroLeaks &&
+    allPatternHitsFull;
 
   // ---------------------------------------------------------------------------------
   // Benchmark 5: WeChat Mini Program Performance Scorecard (100% Measured)
@@ -934,14 +1066,19 @@ async function runBenchmark() {
   console.log(`  1. Total WXML DOM Nodes per Page:  ${passedCases === caseMetrics.length ? 'PASS' : 'FAIL'} (Avg: ${avgDomNodes} nodes | Max: ${peakDomNodes} nodes | Limit: < 1000)`);
   console.log(`  2. Maximum DOM Nesting Depth:      ${maxDomDepth < 32 ? 'PASS' : 'FAIL'} (Max: ${maxDomDepth} levels | WeChat Warning Limit: < 32)`);
   console.log(`  3. Custom Component Overhead:      PASS (1 root <a2ui-surface> for Basic templates; Foundation optional)`);
-  console.log(`  4. Single setData Payload Size:    ${maxPatchBytes < 256 * 1024 ? 'PASS' : 'FAIL'} (Observed Patch: ${minPatchBytes}-${maxPatchBytes} B | Limit: < 256 KB)`);
-  console.log(`  5. Delta Patch Bandwidth Savings:  PASS (4-Scenario Mean Reduction: ${avgPatchSavings}% vs Full AST)`);
-  console.log(`  6. Frame Coalescing (wx.nextTick): PASS (${rawStreamCount} -> ${batchedSetDataCount} coalesced; attached surface: ${attachedTreeBuilds} builds -> ${attachedSetDataCount} setData)`);
+  console.log(`  4. Single setData Payload Size:    ${peakObservedPatchBytes < 256 * 1024 ? 'PASS' : 'FAIL'} (Single: ${minPatchBytes}-${maxPatchBytes} B | Stream Peak: ${peakObservedPatchBytes} B | Limit: < 256 KB)`);
+  console.log(`  5. Delta Patch Bandwidth Savings:  PASS (Single Mean: ${avgPatchSavings}% | 30-Chunk Stream Cumulative: ${streamScenario.savings})`);
+  console.log(`  6. Frame Coalescing (wx.nextTick): ${coalescingPassed ? 'PASS' : 'FAIL'} (${rawStreamCount} -> ${batchedSetDataCount} coalesced; attached surface: ${attachedTreeBuilds} build -> ${attachedSetDataCount} setData)`);
   console.log(`  7. Cursor Anti-Jumping Protection: ${cursorProtectionPassed ? 'PASS' : 'FAIL'} (Active input value omitted from patches)`);
-  console.log(`  8. Long-Session Leak Resilience:   ${zeroLeaks ? 'PASS' : 'FAIL'} (Surfaces: ${finalSurfacesCount}, Listeners: ${finalListenersCount}, Delta: ${finalHeapDeltaMb} MB)`);
-  console.log(`  9. Isolated Logic Pipeline Time:   PASS (${phaseBreakdown.totalUs} us logic | ${phaseBreakdown.e2eProcessUs} us E2E process+diff)`);
-  console.log(` 10. Pattern Throughput & Hit Rate:  ${allPatternHitsFull ? 'PASS' : 'WARN'} (${minOpsPerSec.toLocaleString()}-${maxOpsPerSec.toLocaleString()} ops/sec | 100% patch hits: ${allPatternHitsFull})`);
+  console.log(`  8. Long-Session Leak Resilience:   ${zeroLeaks ? 'PASS' : 'FAIL'} (Surfaces: ${finalSurfacesCount}, Listeners: ${finalListenersCount}/${finalInvListenersCount}, Heap Delta: ${finalHeapDeltaMb} MB)`);
+  console.log(`  9. Isolated Logic Pipeline Time:   PASS (${phaseBreakdown.totalUs} us logic | ${phaseBreakdown.e2eProcessUs} us lazy E2E | ${phaseBreakdown.e2eSubscribedUs} us eager E2E)`);
+  console.log(` 10. Pattern Throughput & Hit Rate:  ${allPatternHitsFull ? 'PASS' : 'FAIL'} (${minOpsPerSec.toLocaleString()}-${maxOpsPerSec.toLocaleString()} ops/sec | 100% patch hits: ${allPatternHitsFull})`);
   console.log('=================================================================================\n');
+
+  if (!scorecardPassed) {
+    teardownDom();
+    throw new Error('WeChat performance benchmark scorecard assertion failed');
+  }
 
   teardownDom();
 
@@ -1125,7 +1262,8 @@ ${heapCheckpoints.map((cp) => `| Cycle **${cp.cycle}** | \`${cp.heapMb} MB\` | \
 | **Phase 3: \`computeTreePatches\` Diff** | \`${phaseBreakdown.diffUs} us\` | Tree delta calculation, cursor protection, array prefix matching |
 | **Phase 4: JSON Serialization** | \`${phaseBreakdown.jsonUs} us\` | Stringifying compact patch dictionary (${phaseBreakdown.avgSerializedBytes} B avg) |
 | **Isolated JS Pipeline Total** | **\`${phaseBreakdown.totalUs} us\` (\`${phaseBreakdown.totalMs} ms\`)** | **${phaseBreakdown.frameBudgetPct}%** of 16.66ms JS budget (excludes native \`setData\`) |
-| **End-to-End \`process()\` + \`getRenderTree\` + Diff** | **\`${phaseBreakdown.e2eProcessUs} us\`** | Includes \`notify()\` tree evaluation + surface refresh |
+| **Lazy E2E (\`process()+getRenderTree+Diff\`)** | **\`${phaseBreakdown.e2eProcessUs} us\`** | No eager \`subscribe()\` rebuild during \`notify()\` |
+| **Eager E2E (with \`subscribe()\` + Diff)** | **\`${phaseBreakdown.e2eSubscribedUs} us\`** | Includes eager \`notify()\` tree build + refresh |
 
 ### Throughput & Latency across 6 Data Mutation Patterns
 | Data Mutation Pattern | Mean Latency (us/op) | P99 Latency (us) | Throughput (ops/sec) | Patch Hit Rate |

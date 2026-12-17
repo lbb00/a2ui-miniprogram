@@ -293,28 +293,37 @@ function resolveDeep(target, dataModel, scope = null, depth = 0, seen = null, ex
     return resolveValue(target, dataModel, scope, extraCtx);
   }
 
+  // Enforce recursion depth limit consistently before binding/function fast paths
+  if (depth > 32) {
+    return target;
+  }
+
+  // Active ancestor cycle guard (allows shared DAG siblings across branches while breaking cycles)
+  const visited = seen || new WeakSet();
+  if (visited.has(target)) {
+    return target;
+  }
+
   // In deep resolution, only resolve explicit 1.0 @path or function calls to avoid corrupting business data with 'path' keys
   if (isPathBinding(target, true) || isFunctionCall(target)) {
     return resolveValue(target, dataModel, scope, extraCtx);
   }
 
-  // Protection against depth overflow and circular reference crashes (SEC-H2)
-  const visited = seen || new WeakSet();
-  if (depth > 32 || visited.has(target)) {
-    return target;
-  }
   visited.add(target);
+  try {
+    if (Array.isArray(target)) {
+      return target.map((item) => resolveDeep(item, dataModel, scope, depth + 1, visited, extraCtx));
+    }
 
-  if (Array.isArray(target)) {
-    return target.map((item) => resolveDeep(item, dataModel, scope, depth + 1, visited, extraCtx));
+    const result = {};
+    for (const key of Object.keys(target)) {
+      if (key === '__proto__' || key === 'prototype' || key === 'constructor') continue;
+      result[key] = resolveDeep(target[key], dataModel, scope, depth + 1, visited, extraCtx);
+    }
+    return result;
+  } finally {
+    visited.delete(target);
   }
-
-  const result = {};
-  for (const key of Object.keys(target)) {
-    if (key === '__proto__' || key === 'prototype' || key === 'constructor') continue;
-    result[key] = resolveDeep(target[key], dataModel, scope, depth + 1, visited, extraCtx);
-  }
-  return result;
 }
 
 /**

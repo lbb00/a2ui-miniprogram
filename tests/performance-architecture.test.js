@@ -582,15 +582,35 @@ console.log('\n👉 [7/7] Verify subscribeInvalidation, single-build coalescing 
   ]);
   invEngine.clear();
   assert.deepStrictEqual(invEvents[invEvents.length - 1], { sid: 'surf_clear', meta: { deleted: true } });
-  unsubInv();
-  assert.strictEqual(invEngine.invalidationListeners.size, 0);
+
+  // destroy() clears active subscriptions while listeners are still registered
+  const countBeforeDestroy = invEvents.length;
+  assert.strictEqual(invEngine.invalidationListeners.size, 1);
   invEngine.destroy();
+  assert.strictEqual(invEngine.invalidationListeners.size, 0, 'destroy() must clear active invalidationListeners');
+  invEngine.process([{ createSurface: { surfaceId: 'after_destroy', components: [{ id: 'root', component: 'Text', text: 'x' }] } }]);
+  assert.strictEqual(invEvents.length, countBeforeDestroy, 'Destroyed engine must not emit invalidation events');
+  unsubInv();
 
   // 3. Attached <a2ui-surface> 50-msg burst coalesces to 1 getRenderTree build and 1 setData call
   let surfaceDef = null;
   global.Component = (def) => { surfaceDef = def; };
   delete require.cache[require.resolve('../miniprogram/components/a2ui-surface/a2ui-surface.js')];
   require('../miniprogram/components/a2ui-surface/a2ui-surface.js');
+
+  function applyPatchToView(viewObj, patch) {
+    for (const [rawPath, val] of Object.entries(patch || {})) {
+      const tokens = [];
+      rawPath.replace(/([^.[\]]+)|\[(\d+)\]/g, (_, prop, idx) => {
+        tokens.push(idx !== undefined ? Number(idx) : prop);
+      });
+      let cur = viewObj;
+      for (let i = 0; i < tokens.length - 1; i++) {
+        cur = cur[tokens[i]];
+      }
+      cur[tokens[tokens.length - 1]] = val;
+    }
+  }
 
   const scheduledCallbacks = [];
   const prevWx = global.wx;
@@ -619,11 +639,13 @@ console.log('\n👉 [7/7] Verify subscribeInvalidation, single-build coalescing 
 
     let setDataCalls = 0;
     let lastPatch = null;
+    const simulatedView = { localRenderTree: null, uiState: {} };
     const surfaceInst = {
       data: { surfaceId: 'surf_burst', localRenderTree: null, uiState: {} },
       setData(patch, cb) {
         setDataCalls++;
         lastPatch = patch;
+        applyPatchToView(simulatedView, patch);
         if (patch && patch.localRenderTree !== undefined) {
           this.data.localRenderTree = patch.localRenderTree;
         }
@@ -638,6 +660,7 @@ console.log('\n👉 [7/7] Verify subscribeInvalidation, single-build coalescing 
     // Reset counters after initial setEngine sync
     treeBuilds = 0;
     setDataCalls = 0;
+    lastPatch = null;
 
     for (let i = 1; i <= 50; i++) {
       burstEngine.process([
@@ -649,14 +672,17 @@ console.log('\n👉 [7/7] Verify subscribeInvalidation, single-build coalescing 
     scheduledCallbacks[0]();
     assert.strictEqual(treeBuilds, 1, 'Coalesced frame must build render tree once');
     assert.strictEqual(setDataCalls, 1, 'Coalesced frame must issue only 1 setData');
-    assert.strictEqual(surfaceInst.data.localRenderTree.children[0].text, 'Chunk **50**');
+    assert.strictEqual(lastPatch['localRenderTree.children[0].text'], 'Chunk **50**', 'Exact delta patch key must carry final chunk');
+    assert.strictEqual(simulatedView.localRenderTree.children[0].text, 'Chunk **50**', 'Simulated view tree updated by patch');
 
     // Verify tracked overlay uiState reconciliation still syncs _open changes
     surfaceInst.data.uiState = { dlg_open: false };
+    simulatedView.uiState = { dlg_open: false };
     const overlayOld = { id: 'root', component: 'Column', children: [{ id: 'dlg', uiKey: 'dlg', component: 'Modal', open: false }] };
     const overlayNew = { id: 'root', component: 'Column', children: [{ id: 'dlg', uiKey: 'dlg', component: 'Modal', open: true }] };
     surfaceInst._applyTreeUpdate(overlayOld, overlayNew, 'surf_burst');
     assert.strictEqual(lastPatch['uiState.dlg_open'], true, 'Tracked modal _open state must still synchronize');
+    assert.strictEqual(simulatedView.uiState.dlg_open, true);
     surfaceDef.lifetimes.detached.call(surfaceInst);
     assert.strictEqual(burstEngine.invalidationListeners.size, 0, 'Detaching surface must unsubscribe invalidation listener');
     burstEngine.destroy();
@@ -664,14 +690,247 @@ console.log('\n👉 [7/7] Verify subscribeInvalidation, single-build coalescing 
     global.wx = prevWx;
   }
 
-  // 4. Relative .. and ~0/~1 RFC 6901 pointer edge cases under fast-path resolveSegs
+  // 4. Relative .. and ~0/~1 RFC 6901 pointer edge cases under resolveSegs
   const { resolveSegs, parsePointer } = require('../miniprogram/core/pointer');
   assert.deepStrictEqual(parsePointer('/a~1b/c~0d'), ['a/b', 'c~d']);
   assert.deepStrictEqual(parsePointer('single'), ['single']);
   assert.deepStrictEqual(resolveSegs('done', { base: ['items', '0'] }), ['items', '0', 'done']);
+  assert.deepStrictEqual(resolveSegs('label', { base: ['a', '..', '0'] }), ['0', 'label']);
   assert.deepStrictEqual(resolveSegs('../global', { base: ['items', '0'] }), ['items', 'global']);
 
   console.log('   ✓ P1/P2 subscribeInvalidation, single-build coalescing, lazy instances & pointer edges verified');
+}
+
+// ====================================================================
+// [8] Adversarial Edge Cases: Atomic Instances, Reentrancy, Errors, Sparse & DAG
+// ====================================================================
+console.log('\n👉 [8/8] Verify atomic instance commit, reentrancy guards, error dedup, sparse arrays & DAG depth');
+{
+  const { resolveDeep } = require('../miniprogram/core/data-model');
+
+  // 1. P1-1: Throw during lazy getRenderTree keeps instancesDirty, reports error, aborts wrong-scope fallback, recovers cleanly
+  {
+    const e = new A2UIEngine();
+    let shouldFail = true;
+    e.registerFunction('maybeBoom', () => {
+      if (shouldFail) throw new Error('render_boom');
+      return 'OK';
+    });
+    const errs = [];
+    e.addErrorListener((err) => errs.push(err));
+    e.process([
+      {
+        createSurface: {
+          surfaceId: 's_err',
+          dataModel: { items: [{ tag: 'row0' }] },
+          components: [
+            { id: 'root', component: 'Column', children: ['hdr', 'list'] },
+            { id: 'hdr', component: 'Text', text: { '@call': 'maybeBoom' } },
+            { id: 'list', component: 'Column', children: { path: '/items', componentId: 'btn' } },
+            { id: 'btn', component: 'Button', text: 'Go', action: { functionCall: { '@call': 'setValue', args: { path: 'tag', value: 'MUTATED' } } } },
+          ],
+        },
+      },
+    ]);
+    assert.strictEqual(errs.length, 1, 'onError-only engine must report initial render error once');
+    // Failed executeAction must NOT corrupt instancesDirty or fall back to root-level '/tag'
+    assert.strictEqual(e.executeAction('s_err', 'btn_items:0'), null);
+    assert.strictEqual(e.surfaces.get('s_err').dataModel.tag, undefined, 'Must not mutate wrong root scope /tag');
+    assert.strictEqual(e.surfaces.get('s_err').instancesDirty, true, 'Failed build must retain instancesDirty=true');
+    assert.strictEqual(errs.length, 1, 'Duplicate render error for unchanged mutationVersion must be deduplicated');
+
+    shouldFail = false;
+    e.executeAction('s_err', 'btn_items:0');
+    assert.strictEqual(e.surfaces.get('s_err').dataModel.items[0].tag, 'MUTATED', 'Recovered lazy build must resolve row scope');
+    assert.strictEqual(e.surfaces.get('s_err').instancesDirty, false);
+    e.destroy();
+  }
+
+  // 2. P1-2: Deleting surface reentrantly inside lazy getRenderTree aborts action execution
+  {
+    const e = new A2UIEngine();
+    let sideEffects = 0;
+    e.registerFunction('selfDelete', () => {
+      e.process([{ deleteSurface: { surfaceId: 's_del' } }]);
+      return 'gone';
+    });
+    e.registerFunction('sideEffectFn', () => {
+      sideEffects++;
+      return 1;
+    });
+    e.process([
+      {
+        createSurface: {
+          surfaceId: 's_del',
+          components: [
+            { id: 'root', component: 'Column', children: ['t', 'b'] },
+            { id: 't', component: 'Text', text: { '@call': 'selfDelete' } },
+            { id: 'b', component: 'Button', text: 'Run', action: { functionCall: { '@call': 'sideEffectFn' } } },
+          ],
+        },
+      },
+    ]);
+    const res = e.executeAction('s_del', 'b');
+    assert.strictEqual(res, null);
+    assert.strictEqual(sideEffects, 0, 'Action must not execute on surface deleted mid-build');
+    e.destroy();
+  }
+
+  // 3. P2-1: clear() reentrancy creating same surfaceId must not emit trailing { deleted: true }
+  {
+    const e = new A2UIEngine();
+    e.process([{ createSurface: { surfaceId: 's_re', components: [{ id: 'root', component: 'Text', text: '1' }] } }]);
+    const invSeq = [];
+    e.subscribe((sid, tree) => {
+      if (sid === 's_re' && tree === null) {
+        e.process([{ createSurface: { surfaceId: 's_re', components: [{ id: 'root', component: 'Text', text: '2' }] } }]);
+      }
+    });
+    e.subscribeInvalidation((sid, meta) => {
+      invSeq.push({ sid, deleted: meta.deleted });
+    });
+    e.clear();
+    assert.deepStrictEqual(invSeq, [{ sid: 's_re', deleted: false }], 'Re-created surface must not be followed by stale deleted:true');
+    e.destroy();
+  }
+
+  // 4. P1-3 & P2-2: Error dedup across subscribe + multiple surfaces, plus engine swap during build & input while dirty
+  {
+    let surfaceDef = null;
+    global.Component = (def) => { surfaceDef = def; };
+    delete require.cache[require.resolve('../miniprogram/components/a2ui-surface/a2ui-surface.js')];
+    require('../miniprogram/components/a2ui-surface/a2ui-surface.js');
+
+    const prevWx = global.wx;
+    const queue = [];
+    global.wx = { nextTick(cb) { queue.push(cb); } };
+    try {
+      const e1 = new A2UIEngine();
+      e1.registerFunction('boom', () => { throw new Error('boom_err'); });
+      const errCounts = [];
+      e1.onError((err) => errCounts.push(err));
+      e1.subscribe(() => {}); // Eager subscriber
+
+      const createSurf = (compDef, sid, engine) => {
+        const inst = {
+          data: { surfaceId: sid, localRenderTree: null, uiState: {} },
+          setData(p) { if (p && p.localRenderTree !== undefined) this.data.localRenderTree = p.localRenderTree; },
+          triggerEvent() {},
+        };
+        Object.assign(inst, compDef.methods);
+        compDef.lifetimes.attached.call(inst);
+        inst.setEngine(engine);
+        return inst;
+      };
+
+      const s1 = createSurf(surfaceDef, 's_dup', e1);
+      const s2 = createSurf(surfaceDef, 's_dup', e1);
+
+      e1.process([
+        {
+          createSurface: {
+            surfaceId: 's_dup',
+            dataModel: { v: 'a' },
+            components: [
+              { id: 'root', component: 'Column', children: ['in1', 't_boom'] },
+              { id: 'in1', component: 'TextField', value: { '@path': '/v' } },
+              { id: 't_boom', component: 'Text', text: { '@call': 'boom' } },
+            ],
+          },
+        },
+      ]);
+      while (queue.length > 0) queue.shift()();
+      assert.strictEqual(errCounts.length, 1, 'subscribe + 2 attached surfaces must report error exactly once per version');
+
+      // dispatchInputEvent while error persists increments mutationVersion -> 1 more clean report, no uncaught throw
+      s1.dispatchInputEvent('in1', '/v', 'b');
+      assert.strictEqual(errCounts.length, 2, 'Uncaught throw must not escape dispatchInputEvent');
+      assert.ok(s1, 'surface s1 alive');
+      assert.ok(s2, 'surface s2 alive');
+
+      // P2-2: setEngine mid-getRenderTree drops stale tree from old engine
+      const oldEng = new A2UIEngine();
+      const newEng = new A2UIEngine();
+      newEng.process([{ createSurface: { surfaceId: 's_swap', components: [{ id: 'root', component: 'Text', text: 'NEW_TEXT' }] } }]);
+      let holder = null;
+      oldEng.registerFunction('swapNow', () => {
+        holder.setEngine(newEng);
+        return 'OLD_TEXT';
+      });
+      oldEng.process([{ createSurface: { surfaceId: 's_swap', components: [{ id: 'root', component: 'Text', text: { '@call': 'swapNow' } }] } }]);
+
+      holder = createSurf(surfaceDef, 's_swap', newEng);
+      holder._applyLiveTree(oldEng, 's_swap', holder._sessionEpoch, holder._renderGen);
+      assert.strictEqual(holder.engine, newEng);
+      assert.strictEqual(holder.data.localRenderTree.text, 'NEW_TEXT', 'Old engine finishing mid-swap must not clobber new engine view');
+
+      surfaceDef.lifetimes.detached.call(s1);
+      surfaceDef.lifetimes.detached.call(s2);
+      surfaceDef.lifetimes.detached.call(holder);
+      e1.destroy();
+      oldEng.destroy();
+      newEng.destroy();
+    } finally {
+      global.wx = prevWx;
+    }
+  }
+
+  // 5. P1-4 & P2-5: Sparse array list ignores holes (no 5000 phantom rows) and escapes ~ in scope paths
+  {
+    const e = new A2UIEngine();
+    e.process([
+      {
+        createSurface: {
+          surfaceId: 's_sparse',
+          dataModel: { items: [], 'a:b': [{ n: 'COL1' }], 'a~1b': [{ n: 'TILDE1' }] },
+          components: [
+            { id: 'root', component: 'Column', children: ['sparse_box', 'l1', 'l2'] },
+            { id: 'sparse_box', component: 'Column', children: { path: '/items', componentId: 'row_txt' } },
+            { id: 'row_txt', component: 'Text', text: { '@path': 'tag' } },
+            { id: 'l1', component: 'Column', children: { path: '/a:b', componentId: 'b_share' } },
+            { id: 'l2', component: 'Column', children: { path: '/a~01b', componentId: 'b_share' } },
+            { id: 'b_share', component: 'Button', text: { '@path': 'n' }, action: { event: { name: 'tap', context: { n: { '@path': 'n' } } } } },
+          ],
+        },
+      },
+    ]);
+    e.process([{ updateDataModel: { surfaceId: 's_sparse', path: '/items/5000', value: { tag: 'REAL_5000' } } }]);
+    const tree = e.getRenderTree('s_sparse');
+    assert.strictEqual(tree.children[0].children.length, 1, 'Sparse array /items/5000 must render only index 5000, not 5000 holes');
+    assert.strictEqual(tree.children[0].children[0].text, 'REAL_5000');
+
+    const b1 = tree.children[1].children[0];
+    const b2 = tree.children[2].children[0];
+    assert.notStrictEqual(b1.id, b2.id, '/a:b and /a~01b must produce distinct instanceIds');
+    assert.strictEqual(e.createActionMessage('s_sparse', b1.id).action.context.n, 'COL1');
+    assert.strictEqual(e.createActionMessage('s_sparse', b2.id).action.context.n, 'TILDE1');
+    e.destroy();
+  }
+
+  // 6. P1-5 & P2-3: resolveDeep stops bindings beyond depth 32 and resolves shared DAG siblings while guarding cycles
+  {
+    let deepNode = { '@call': 'add', args: { a: 1, b: 2 } };
+    for (let d = 0; d <= 32; d++) {
+      deepNode = { nested: deepNode };
+    }
+    const resDeep = resolveDeep(deepNode, {}, null, 0, undefined, {});
+    let cur = resDeep;
+    for (let d = 0; d <= 32; d++) cur = cur.nested;
+    assert.deepStrictEqual(cur, { '@call': 'add', args: { a: 1, b: 2 } }, 'resolveDeep must not evaluate function call beyond depth 32');
+
+    const shared = { label: { '@path': '/name' } };
+    const dagOut = resolveDeep({ left: shared, right: shared }, { name: 'Alice' });
+    assert.strictEqual(dagOut.left.label, 'Alice');
+    assert.strictEqual(dagOut.right.label, 'Alice', 'Shared sibling DAG containers must both resolve');
+
+    const cyclic = { label: { '@path': '/name' } };
+    cyclic.self = cyclic;
+    const cycOut = resolveDeep(cyclic, { name: 'Bob' });
+    assert.strictEqual(cycOut.label, 'Bob');
+    assert.strictEqual(cycOut.self, cyclic, 'True ancestor cycle must terminate cleanly');
+  }
+
+  console.log('   ✓ All adversarial P1/P2 edge cases verified');
 }
 
 console.log('\n================================================================');

@@ -177,7 +177,9 @@ function resolveSegs(path, scope) {
     path !== '.' &&
     path !== '..' &&
     path.indexOf('/') === -1 &&
-    path.indexOf('~') === -1
+    path.indexOf('~') === -1 &&
+    !scope.base.includes('.') &&
+    !scope.base.includes('..')
   ) {
     return scope.base.concat(path);
   }

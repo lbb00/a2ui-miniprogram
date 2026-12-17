@@ -1529,21 +1529,52 @@ class A2UIEngine {
     return () => this.invalidationListeners.delete(listener);
   }
 
+  _bumpSurfaceMutation(surface) {
+    if (!surface) return;
+    surface.mutationVersion = (surface.mutationVersion || 0) + 1;
+    surface.lastRenderErrorVersion = -1;
+    surface.instancesDirty = true;
+  }
+
+  _reportRenderError(surfaceId, err, expectedVersion = null) {
+    const surface = this.surfaces.get(surfaceId);
+    if (surface) {
+      const currentVersion = surface.mutationVersion || 0;
+      if (expectedVersion !== null && currentVersion !== expectedVersion) {
+        return;
+      }
+      if (surface.lastRenderErrorVersion === currentVersion) {
+        return;
+      }
+      surface.lastRenderErrorVersion = currentVersion;
+    }
+    const message = err && err.message ? err.message : String(err);
+    console.error(`[A2UI] Failed to build render tree for surface '${surfaceId}':`, err);
+    this.emitError(surfaceId, ErrorCodes.EXECUTION_ERROR, '/', message);
+  }
+
   notify(surfaceId) {
-    if (this.listeners.size > 0) {
+    const shouldBuildEagerly =
+      this.listeners.size > 0 ||
+      (this.invalidationListeners.size === 0 && this.errorListeners.size > 0);
+
+    if (shouldBuildEagerly) {
+      const surface = this.surfaces.get(surfaceId);
+      const startVersion = surface ? (surface.mutationVersion || 0) : null;
       let tree = null;
       try {
         tree = this.getRenderTree(surfaceId);
       } catch (err) {
-        console.error(`[A2UI] Failed to build render tree for surface '${surfaceId}':`, err);
-        this.emitError(surfaceId, ErrorCodes.EXECUTION_ERROR, '/', err.message || String(err));
+        this._reportRenderError(surfaceId, err, startVersion);
       }
 
-      for (const listener of this.listeners) {
-        try {
-          listener(surfaceId, tree);
-        } catch (e) {
-          console.error('Listener notify error:', e);
+      if (this.listeners.size > 0) {
+        for (const listener of this.listeners) {
+          try {
+            listener(surfaceId, tree);
+          } catch (e) {
+            console.error('Listener notify error:', e);
+          }
         }
       }
     }
@@ -1777,7 +1808,7 @@ class A2UIEngine {
         if (Array.isArray(components)) {
           this._ingestComponents(surface, components);
         }
-        surface.instancesDirty = true;
+        this._bumpSurfaceMutation(surface);
         return surfaceId;
       }
 
@@ -1793,7 +1824,7 @@ class A2UIEngine {
         if (Array.isArray(components)) {
           this._ingestComponents(surface, components);
         }
-        surface.instancesDirty = true;
+        this._bumpSurfaceMutation(surface);
         return surfaceId;
       }
 
@@ -1818,14 +1849,14 @@ class A2UIEngine {
           } else {
             console.warn(`[A2UI] Ignored primitive root update on surface '${surfaceId}' to prevent dataModel wipeout.`);
           }
-          surface.instancesDirty = true;
+          this._bumpSurfaceMutation(surface);
           return surfaceId;
         }
 
         const segs = parsePointer(path);
         try {
           surface.dataModel = setIn(surface.dataModel, segs, modelPayload);
-          surface.instancesDirty = true;
+          this._bumpSurfaceMutation(surface);
         } catch (err) {
           console.error(`[A2UI] updateDataModel error on path '${path}':`, err);
           this.emitError(surfaceId, ErrorCodes.EXECUTION_ERROR, path, err.message || String(err));
@@ -1866,9 +1897,9 @@ class A2UIEngine {
       return null;
     }
 
-    // Clear instance registry and rebuild
-    surface.instances = new Map();
-    surface.instancesDirty = false;
+    // Build instances into local map first; commit only after full traversal succeeds for unchanged surface
+    const startVersion = surface.mutationVersion || 0;
+    const nextInstances = new Map();
     const dataModel = surface.dataModel;
     const treeCheckState = { visiting: new Set(), cache: new Map(), depth: 0 };
     const ancestors = new Set();
@@ -1906,8 +1937,8 @@ class A2UIEngine {
       try {
         const instanceId = instanceSuffix ? `${comp.id}_${instanceSuffix}` : comp.id;
 
-        // Register instance to support accurate Action reporting and two-way addressing (CR-C1)
-        surface.instances.set(instanceId, { comp, scope });
+        // Register instance into staged map until whole tree succeeds
+        nextInstances.set(instanceId, { comp, scope });
 
         const node = {
           id: instanceId,
@@ -2290,6 +2321,7 @@ class A2UIEngine {
         // Case A: Static array children ["id1", "id2"]
         if (Array.isArray(comp.children)) {
           for (let i = 0; i < comp.children.length; i++) {
+            if (nodeCount >= MAX_TOTAL_NODES) break;
             const childNode = buildNode(comp.children[i], depth + 1, scope, instanceSuffix);
             if (childNode) {
               node.children.push(childNode);
@@ -2313,9 +2345,11 @@ class A2UIEngine {
           if (Array.isArray(listData)) {
             let baseScopeId = '';
             if (listSegs.length > 0) {
-              baseScopeId = listSegs.map((s) => String(s).replace(/:/g, '~c')).join(':');
+              baseScopeId = listSegs.map((s) => String(s).replace(/~/g, '~0').replace(/:/g, '~1')).join(':');
             }
             for (let index = 0; index < listData.length; index++) {
+              if (nodeCount >= MAX_TOTAL_NODES) break;
+              if (!(index in listData)) continue;
               const item = listData[index];
               const itemScope = {
                 base: listSegs.concat(String(index)),
@@ -2328,7 +2362,7 @@ class A2UIEngine {
               // Unique collision-resistant instance ID suffix (CR-N4 / OPT-2)
               const scopeId = baseScopeId ? `${baseScopeId}:${index}` : String(index);
               const childSuffix = instanceSuffix
-                ? (scopeId.startsWith(instanceSuffix) ? scopeId : `${instanceSuffix}_${scopeId}`)
+                ? (scopeId.startsWith(`${instanceSuffix}:`) ? scopeId : `${instanceSuffix}_${scopeId}`)
                 : scopeId;
 
               const childNode = buildNode(templateCompId, depth + 1, itemScope, childSuffix);
@@ -2418,6 +2452,14 @@ class A2UIEngine {
     };
 
     const rootNode = buildNode('root', 0, null, '');
+    if (
+      !this._isDestroyed &&
+      this.surfaces.get(surfaceId) === surface &&
+      (surface.mutationVersion || 0) === startVersion
+    ) {
+      surface.instances = nextInstances;
+      surface.instancesDirty = false;
+    }
     if (rootNode && surface.theme) {
       rootNode.theme = surface.theme;
     }
@@ -2432,9 +2474,17 @@ class A2UIEngine {
     if (!surface) return null;
 
     if (surface.instancesDirty) {
+      const startVersion = surface.mutationVersion || 0;
       try {
         this.getRenderTree(surfaceId);
-      } catch (_) {}
+      } catch (err) {
+        this._reportRenderError(surfaceId, err, startVersion);
+        return null;
+      }
+      const currentSurface = this.surfaces.get(surfaceId);
+      if (this._isDestroyed || currentSurface !== surface || (currentSurface.mutationVersion || 0) !== startVersion) {
+        return null;
+      }
     }
 
     const inst = surface.instances.get(instanceId);
@@ -2694,6 +2744,7 @@ class A2UIEngine {
         }
       }
       for (const invListener of this.invalidationListeners) {
+        if (this.surfaces.has(sId)) break;
         try {
           invListener(sId, { deleted: true });
         } catch (e) {
